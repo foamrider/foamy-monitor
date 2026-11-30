@@ -21,8 +21,9 @@
 //! "Displays overlap. Adjust their arrangement", …).
 //!
 //! - State: `$XDG_RUNTIME_DIR/foamy-monitor-<first 16 hex of
-//!   sha256($HYPRLAND_INSTANCE_SIGNATURE or "default")>/` (fallback
-//!   `/tmp/foamy-<uid>`), mode 0700: `state.json` (0600, atomic rename;
+//!   sha256($HYPRLAND_INSTANCE_SIGNATURE or "default")>/` when
+//!   `$XDG_RUNTIME_DIR` is a private user directory, else
+//!   `/tmp/foamy-<euid>/foamy-monitor-<hash>/`, mode 0700: `state.json` (0600, atomic rename;
 //!   `phase` idle|applying|testing|saving|reverting, `base`, `draft`,
 //!   `error` (after a reverted trial also in parts, `errorReason` and
 //!   `errorProblems`: see below), `revision` +1 per write, `gtkScale`, and
@@ -32,7 +33,7 @@
 //!   `configBefore`, `configAfter` and `gtkEnvironmentBefore` are not shown
 //!   in replies), `monitors.lua.backup` (0600, written before Keep saves),
 //!   and the `flock` files `state.lock` (every action and worker step) and
-//!   `trial.lock` (the worker).
+//!   `trial.lock` (the worker), each acquired within a 5 s deadline.
 //! - Displays: `hyprctl monitors all -j` (each tool run has a 5 s deadline,
 //!   output capped at 8 MiB; a nonzero exit is an error with its stripped
 //!   stderr, else stdout, else "<tool> failed (<code>)"). Entries get
@@ -105,15 +106,16 @@
 //!
 //! - `check` → `{"ok","missingPackages":["fluxcast-git"|"ffmpeg"…],
 //!   "peers":[],"error":"Please install …"|""}`, exit 0.
-//! - `scan` runs `fluxcast --wfd-scan --wfd-timeout N` and prints one line:
+//! - `scan` runs `fluxcast --wfd-scan --wfd-timeout N` (bounded by a hard
+//!   deadline of 15 s at the default 8 s timeout) and prints one line:
 //!   `{"ok":true,"error":"","peers":[{"index","address" (upper case),
 //!   "name" (U+0085, U+2028 and U+2029 in it become spaces),"source",
 //!   "wfdCapable"}]}`, exit 0; `{"ok":false,"error":"Scan
 //!   cancelled","peers":[]}`, exit 130, after a stop signal; the reason of
 //!   the last "ERROR:" line that gives one (or "Wireless display scan
-//!   failed") with FluxCast's exit status; "Wireless display scan failed",
-//!   exit 1, for output past 4 MiB; the `check` reply for a missing package
-//!   (exit 69). Only `\n`, `\r\n` and `\r` end a line.
+//!   failed") with FluxCast's exit status (exit 1 on deadline); "Wireless
+//!   display scan failed", exit 1, for output past 4 MiB; the `check` reply
+//!   for a missing package (exit 69). Only `\n`, `\r\n` and `\r` end a line.
 //! - `cast` runs `fluxcast --protocol wfd --wfd-peer MAC --monitor NAME
 //!   --output-res R --fps F --bitrate B --wfd-timeout T` and prints JSON
 //!   lines `{"type":"phase","phase":"starting|scanning|connecting|waiting|
@@ -128,8 +130,9 @@
 //!   merged into one pipe (a scan keeps 4 MiB and fails past it, a cast
 //!   line keeps 64 KiB; the rest is read and dropped),
 //!   `PYTHONUNBUFFERED=1`, and `PR_SET_PDEATHSIG(SIGINT)`, its own cleanup
-//!   path, for when Quickshell SIGKILLs the bridge. The first stop signal
-//!   sends SIGINT to FluxCast; each later one SIGTERM to its process group.
+//!   path, for when Quickshell SIGKILLs the bridge. Stop signals escalate
+//!   `SIGINT` to FluxCast -> `SIGTERM` to its process group -> `SIGKILL` to
+//!   its process group.
 //!
 //! Helpers never exit 126 or 127 (the shell reads those as "no helper for
 //! this CPU"): 127 for a missing package became 69, and a FluxCast status of

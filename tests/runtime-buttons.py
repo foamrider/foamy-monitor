@@ -37,6 +37,7 @@ def run(theme):
         PATH=f"{fake}:{r.env['PATH']}",
         FOAMY_CALLS=str(r.base / "calls.log"),
         FOAMY_FAKEBIN=str(fake),
+        FOAMY_PYTHON=os.path.realpath(sys.executable),
     )
     r.start()
     try:

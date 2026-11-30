@@ -908,9 +908,10 @@ PanelKeyCatcher {
           // Bleeds by its inset so the label and slider line up with the fields.
           FoamyCursorSurface {
             id: brightnessRow
-            x: -FoamyStyle.gap
+            anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width + FoamyStyle.gap * 2
             height: brightnessColumn.implicitHeight + FoamyStyle.gap * 2
+            cursorShape: Qt.ArrowCursor
             hasCursor: view.hasCursor("brightness")
             byKeys: cursor.byKeys
             onHovered: view.hover("brightness")
@@ -1008,6 +1009,7 @@ PanelKeyCatcher {
             color: view.gtkScale.error ? view.errorColor : FoamyPalette.secondaryText
             small: true
             wrapMode: Text.WordWrap
+            Accessible.role: view.gtkScale.error ? Accessible.AlertMessage : Accessible.StaticText
           }
         }
 
@@ -1039,6 +1041,9 @@ PanelKeyCatcher {
             }
           }
           Label {
+            id: wirelessStatusLabel
+            objectName: "wirelessStatusLabel"
+            readonly property bool isError: MonitorService.castRunning ? MonitorService.castPhase === "error" : MonitorService.wirelessError !== ""
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
@@ -1046,8 +1051,9 @@ PanelKeyCatcher {
             bottomPadding: FoamyStyle.padding
             visible: text !== ""
             text: MonitorService.castRunning ? view.wirelessPhaseLabel() : MonitorService.wirelessError ? view.tr(MonitorService.wirelessError) : MonitorService.scanning || MonitorService.wirelessScanState === "idle" || MonitorService.wirelessPeers.length ? "" : view.tr("No receivers found")
-            color: MonitorService.wirelessError && !MonitorService.castRunning ? view.errorColor : FoamyPalette.mutedText
+            color: isError ? view.errorColor : FoamyPalette.mutedText
             small: true
+            Accessible.role: isError ? Accessible.AlertMessage : Accessible.StaticText
           }
           // A scan with nothing to show yet: a searching row where the list
           // will appear. The icon breathes unless motion is reduced.

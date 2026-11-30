@@ -8,7 +8,7 @@ use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Access, access};
@@ -27,6 +27,19 @@ pub const MISSING: u8 = 69;
 const SCAN_OUTPUT: usize = 4 << 20;
 /// A longer cast log line is cut here (the rest of the line is dropped).
 const LINE_LIMIT: usize = 64 << 10;
+/// Grace given to FluxCast's own SIGINT cleanup before escalating to SIGTERM.
+const STOP_TERM_AFTER: Duration = Duration::from_secs(12);
+/// Grace given to SIGTERM of FluxCast's process group before SIGKILL.
+const STOP_KILL_AFTER: Duration = Duration::from_secs(2);
+/// Grace given to SIGTERM of a timed-out scan before SIGKILL.
+const SCAN_KILL_AFTER: Duration = Duration::from_secs(1);
+
+/// Hard wall-clock deadline for `fluxcast --wfd-scan --wfd-timeout N`: `N`
+/// plus startup/teardown slack (15 s at the default 8 s timeout, 3 s at 1 s).
+fn scan_budget(timeout_secs: i64) -> Duration {
+    let base = u64::try_from(timeout_secs).unwrap_or(8);
+    Duration::from_secs(base.saturating_add(base.clamp(2, 7)))
+}
 
 fn emit(payload: &Value) {
     let mut line = serde_json::to_string(payload).unwrap_or_default();
@@ -199,29 +212,98 @@ fn start(args: &[String]) -> io::Result<(Child, PipeReader)> {
     Ok((child, reader))
 }
 
-/// What a stop signal does: the first asks FluxCast to clean up (SIGINT to
-/// it), every later one escalates to SIGTERM for its whole process group.
+fn signal_group_or_proc(pid: Pid, signal: Signal) {
+    if kill_process_group(pid, signal).is_err() {
+        let _ = kill_process(pid, signal);
+    }
+}
+
+/// Manages stopping FluxCast:
+/// - External stop signals escalate `SIGINT` (1st) -> `SIGTERM` group (2nd,
+///   or after [`STOP_TERM_AFTER`]) -> `SIGKILL` group (3rd, or after
+///   [`STOP_KILL_AFTER`]).
+/// - For `scan`, an optional `scan_deadline` terminates a stalled FluxCast
+///   with `SIGTERM` group -> `SIGKILL` group without marking the scan as
+///   caller-cancelled (`requested()` stays false, `timed_out` becomes true).
 struct Stopper {
     cast: bool,
     count: u32,
+    timed_out: bool,
+    scan_deadline: Option<Instant>,
+    next_escalation: Option<Instant>,
 }
 
 impl Stopper {
+    fn new(cast: bool, scan_deadline: Option<Instant>) -> Self {
+        Self {
+            cast,
+            count: 0,
+            timed_out: false,
+            scan_deadline,
+            next_escalation: None,
+        }
+    }
+
     fn stop(&mut self, child: Option<&Child>) {
+        if self.timed_out && self.count < 2 {
+            self.count = 2;
+        }
         self.count += 1;
+        self.scan_deadline = None;
         if self.cast {
             emit(
                 &json!({"type": "phase", "phase": "stopping", "detail": "Stopping the cast cleanly"}),
             );
         }
+        let now = Instant::now();
+        self.next_escalation = match self.count {
+            1 => Some(now + STOP_TERM_AFTER),
+            2 => Some(now + STOP_KILL_AFTER),
+            _ => None,
+        };
         let Some(child) = child else { return };
         let Some(pid) = Pid::from_raw(child.id() as i32) else {
             return;
         };
-        if self.count == 1 {
-            let _ = kill_process(pid, Signal::INT);
-        } else if kill_process_group(pid, Signal::TERM).is_err() {
-            let _ = kill_process(pid, Signal::TERM);
+        match self.count {
+            1 => {
+                let _ = kill_process(pid, Signal::INT);
+            }
+            2 => signal_group_or_proc(pid, Signal::TERM),
+            _ => signal_group_or_proc(pid, Signal::KILL),
+        }
+    }
+
+    /// Fires any due scan deadline or stop escalation and returns the wait
+    /// until the next scheduled deadline, if any.
+    fn advance(&mut self, child: Option<&Child>) -> Option<Duration> {
+        let now = Instant::now();
+        if let Some(deadline) = self.scan_deadline
+            && now >= deadline
+        {
+            self.scan_deadline = None;
+            self.timed_out = true;
+            self.next_escalation = Some(now + SCAN_KILL_AFTER);
+            if let Some(pid) = child.and_then(|c| Pid::from_raw(c.id() as i32)) {
+                signal_group_or_proc(pid, Signal::TERM);
+            }
+        }
+        if let Some(escalation) = self.next_escalation
+            && now >= escalation
+        {
+            if self.timed_out && self.count == 0 {
+                self.next_escalation = None;
+                if let Some(pid) = child.and_then(|c| Pid::from_raw(c.id() as i32)) {
+                    signal_group_or_proc(pid, Signal::KILL);
+                }
+            } else {
+                self.stop(child);
+            }
+        }
+        match (self.scan_deadline, self.next_escalation) {
+            (Some(a), Some(b)) => Some(a.min(b).saturating_duration_since(Instant::now())),
+            (Some(a), None) | (None, Some(a)) => Some(a.saturating_duration_since(Instant::now())),
+            (None, None) => None,
         }
     }
 
@@ -280,8 +362,8 @@ fn wait_ready(
     result
 }
 
-/// Reads FluxCast's output until it ends, handling stop signals; `chunk`
-/// gets each piece read.
+/// Reads FluxCast's output until it ends, handling stop signals and deadlines;
+/// `chunk` gets each piece read.
 fn pump(
     child: &Child,
     mut output: PipeReader,
@@ -292,7 +374,8 @@ fn pump(
     let mut buffer = vec![0u8; 16 * 1024];
     let mut open = true;
     while open {
-        for ready in wait_ready(Some(&output), stops, None) {
+        let wait = stopper.advance(Some(child));
+        for ready in wait_ready(Some(&output), stops, wait) {
             match ready {
                 Ready::Signal => {
                     for _ in 0..drain_signals(stops) {
@@ -319,13 +402,17 @@ fn pump(
     }
 }
 
-/// Waits for FluxCast to exit, still handling stop signals.
+/// Waits for FluxCast to exit, still handling stop signals and deadlines.
 fn reap(mut child: Child, stops: &mut PipeReader, stopper: &mut Stopper) -> io::Result<ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        for ready in wait_ready(None, stops, Some(Duration::from_millis(20))) {
+        let due = stopper.advance(Some(&child));
+        let wait = due.map_or(Duration::from_millis(20), |d| {
+            d.min(Duration::from_millis(20))
+        });
+        for ready in wait_ready(None, stops, Some(wait)) {
             if let Ready::Signal = ready {
                 for _ in 0..drain_signals(stops) {
                     stopper.stop(Some(&child));
@@ -464,10 +551,7 @@ pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
         emit(&dependencies);
         return MISSING;
     }
-    let mut stopper = Stopper {
-        cast: false,
-        count: 0,
-    };
+    let mut stopper = Stopper::new(false, Some(Instant::now() + scan_budget(args.timeout)));
     let command = [
         "--wfd-scan".to_owned(),
         "--wfd-timeout".to_owned(),
@@ -506,14 +590,18 @@ pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
         emit(&json!({"ok": false, "error": "Scan cancelled", "peers": []}));
         return 130;
     }
-    if code != 0 {
+    if stopper.timed_out || code != 0 {
         // A bare "ERROR:" line gives no reason: an earlier one may.
         let message = py::text_lines(&output)
             .filter_map(|line| error_detail(py::rstrip(line)))
             .rfind(|detail| !detail.is_empty())
             .unwrap_or("Wireless display scan failed");
         emit(&json!({"ok": false, "error": message, "peers": []}));
-        return exit_status(code);
+        return if stopper.timed_out {
+            1
+        } else {
+            exit_status(code)
+        };
     }
     if overflow {
         emit(&json!({"ok": false, "error": "Wireless display scan failed", "peers": []}));
@@ -598,10 +686,7 @@ pub fn cast(args: &CastArgs, mut stops: PipeReader) -> u8 {
         args.timeout.to_string(),
     ];
     emit(&json!({"type": "phase", "phase": "starting", "detail": "Preparing FluxCast"}));
-    let mut stopper = Stopper {
-        cast: true,
-        count: 0,
-    };
+    let mut stopper = Stopper::new(true, None);
     let (child, output) = match start(&command) {
         Ok(started) => started,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -750,5 +835,8 @@ mod tests {
         assert_eq!(exit_status(-15), 241);
         assert_eq!(exit_status(127), 1);
         assert_eq!(exit_status(3), 3);
+        assert_eq!(scan_budget(8), Duration::from_secs(15));
+        assert_eq!(scan_budget(1), Duration::from_secs(3));
+        assert_eq!(scan_budget(30), Duration::from_secs(37));
     }
 }

@@ -591,6 +591,57 @@ class DisplayModelTests(unittest.TestCase):
                         self.assertEqual(reply["error"], f"{path} does not hold a state object")
                 self.assertEqual(path.read_bytes(), content)
 
+    def test_runtime_directory_must_be_private_and_falls_back_when_shared(self):
+        import shutil
+
+        signature = f"shared-runtime-{os.getpid()}"
+        shared = self.c.directory / "shared-runtime"
+        shared.mkdir()
+        created = None
+        try:
+            for mode in (0o755, 0o1777):
+                shared.chmod(mode)
+                reply = self.c.call(
+                    "status",
+                    extra={"XDG_RUNTIME_DIR": str(shared), "HYPRLAND_INSTANCE_SIGNATURE": signature},
+                )
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(list(shared.iterdir()), [], f"mode {mode:o} used a shared XDG_RUNTIME_DIR")
+                state_dir = Path(reply["statePath"]).parent
+                created = state_dir
+                self.assertEqual(state_dir.parent, Path(f"/tmp/foamy-{os.geteuid()}"))
+                self.assertEqual(state_dir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(state_dir.parent.stat().st_mode & 0o777, 0o700)
+        finally:
+            if created and created.exists():
+                shutil.rmtree(created, ignore_errors=True)
+
+        bad_rel = self.c.call("status", extra={"XDG_RUNTIME_DIR": "relative-runtime"})
+        self.assertFalse(bad_rel["ok"])
+
+        status = self.c.call("status")
+        state_dir = Path(status["statePath"]).parent
+        state_dir.chmod(0o755)
+        try:
+            widened = self.c.call("status")
+            self.assertFalse(widened["ok"])
+        finally:
+            state_dir.chmod(0o700)
+
+    def test_locked_state_file_times_out_instead_of_hanging(self):
+        import fcntl
+
+        status = self.c.call("status")
+        lock_path = Path(status["statePath"]).parent / "state.lock"
+        with lock_path.open("a+") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            reply = self.c.call("status")
+            elapsed = time.monotonic() - started
+        self.assertFalse(reply["ok"])
+        self.assertIn("state.lock", reply["error"])
+        self.assertLess(elapsed, 12)
+
     def test_mirror_readback_resolves_hyprland_ids_to_connectors(self):
         rows = [monitor(id=1), monitor("eDP-1", id=0, mirrorOf="1"), monitor("HDMI-A-1", id=2, mirrorOf="none", x=1920)]
         self.c.reset("", rows)

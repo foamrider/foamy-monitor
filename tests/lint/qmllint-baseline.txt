@@ -29,11 +29,6 @@ MonitorView.qml: block-scope-var-declaration: var declaration in block scope is 
 MonitorView.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var templates = ["Please install %1", "Could not read display settings: %1", "Unsupported scale for %1", "Unsupported resolution or refresh rate for %1", "Cast 
 MonitorView.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var whole = String(text)
 MonitorView.qml: missing-property: Member "baseSize" not found on type "QObject" | currentValue: String(Style.font.baseSize)
-MonitorView.qml: renamed-type: "Button" is explicitly renamed to "Ui.Button" via a qmldir entry or QT_QML_SOURCE_TYPENAME CMake property, use "Ui.Button" instead. | Button {
-MonitorView.qml: renamed-type: "Button" is explicitly renamed to "Ui.Button" via a qmldir entry or QT_QML_SOURCE_TYPENAME CMake property, use "Ui.Button" instead. | Button {
-MonitorView.qml: renamed-type: "Button" is explicitly renamed to "Ui.Button" via a qmldir entry or QT_QML_SOURCE_TYPENAME CMake property, use "Ui.Button" instead. | Button {
-MonitorView.qml: renamed-type: "PanelKeyCatcher" is explicitly renamed to "Ui.PanelKeyCatcher" via a qmldir entry or QT_QML_SOURCE_TYPENAME CMake property, use "Ui.PanelKeyCatcher" instead. | PanelKeyCatcher {
-MonitorView.qml: renamed-type: "PanelSlider" is explicitly renamed to "Ui.PanelSlider" via a qmldir entry or QT_QML_SOURCE_TYPENAME CMake property, use "Ui.PanelSlider" instead. | PanelSlider {
 Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < screens.length; i++)
 Panel.qml: id-shadows-member: Id for object FoamyMember shadows property "member". Rename one or the other. | if (member.members <= 1 || root.screenName === MonitorService.focusedMonitor)
 Panel.qml: id-shadows-member: Id for object FoamyPopup shadows property "popup". Rename one or the other. | readonly property string screenName: popup.screen ? String(popup.screen.name) : ""

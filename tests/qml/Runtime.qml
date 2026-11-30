@@ -165,7 +165,7 @@ ShellRoot {
   // holds `worker --token runtime-trial`, as the helper checks); "dead"
   // writes a testing phase whose worker is gone; "idle" ends the stand-in.
   function setPhase(phase, then) {
-    sh("python3 - '" + service.statePath + "' " + phase + " <<'PY'\n" + "import fcntl, json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "lock = open(os.path.join(os.path.dirname(p), 'state.lock'), 'a')\n" + "fcntl.flock(lock, fcntl.LOCK_EX)\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase='testing' if phase == 'dead' else phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='runtime-trial', workerPid=0)\n" + "if phase == 'dead':\n" + "    s['snapshot'] = s.get('base', [])\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'worker', '--token', 'runtime-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "with open(p + '.tmp', 'w') as out:\n" + "    json.dump(s, out)\n" + "os.replace(p + '.tmp', p)\n" + "PY", then)
+    sh("\"${FOAMY_PYTHON:-/usr/bin/python3}\" -I - '" + service.statePath + "' " + phase + " <<'PY'\n" + "import fcntl, json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "lock = open(os.path.join(os.path.dirname(p), 'state.lock'), 'a')\n" + "fcntl.flock(lock, fcntl.LOCK_EX)\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase='testing' if phase == 'dead' else phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='runtime-trial', workerPid=0)\n" + "if phase == 'dead':\n" + "    s['snapshot'] = s.get('base', [])\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(120)', 'worker', '--token', 'runtime-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "with open(p + '.tmp', 'w') as out:\n" + "    json.dump(s, out)\n" + "os.replace(p + '.tmp', p)\n" + "PY", then)
   }
   function leaderPanel() {
     for (var i = 0; i < panelCount; i++)
@@ -277,7 +277,7 @@ ShellRoot {
     })
   }
   function inflightB() {
-    shell.sh("python3 - <<'PY'\nimport json, os\np = os.path.join(os.environ['FOAMY_FAKEBIN'], 'monitors.json')\nrows = json.load(open(p))\nrows[2]['y'] = 100\njson.dump(rows, open(p, 'w'))\nPY", inflightC)
+    shell.sh("\"${FOAMY_PYTHON:-/usr/bin/python3}\" -I - <<'PY'\nimport json, os\np = os.path.join(os.environ['FOAMY_FAKEBIN'], 'monitors.json')\nrows = json.load(open(p))\nrows[2]['y'] = 100\njson.dump(rows, open(p, 'w'))\nPY", inflightC)
   }
   function inflightC() {
     eq(shell.service.commandProc.running, true, "still in flight when the event arrives")
@@ -419,6 +419,12 @@ ShellRoot {
     view.activateRequested()
     eq(view.moving, "", "Enter drops it")
     eq(view.LayoutMirroring.enabled, shell.lang === "ar", "popup body mirrors in RTL only")
+    var bRow = view.itemFor("brightness")
+    var mField = view.dropdownFor("mode")
+    eq(bRow.cursorShape, Qt.ArrowCursor, "brightness row uses the arrow cursor on empty space")
+    var bAt = bRow.mapToItem(view, 0, 0)
+    var mAt = mField.mapToItem(view, 0, 0)
+    check(Math.abs(bAt.x - (mAt.x - FoamyStyle.gap)) < 0.5 && Math.abs((bAt.x + bRow.width) - (mAt.x + mField.width + FoamyStyle.gap)) < 0.5, "brightness row bleeds symmetrically by FoamyStyle.gap in LTR and RTL: row=[" + bAt.x + "," + (bAt.x + bRow.width) + "], field=[" + mAt.x + "," + (mAt.x + mField.width) + "]")
     // The plugin has no settings page: no Settings button.
     eq(view.band.settingsButton.visible, false, "no Settings button")
     // Closed with the keys' cursor, reopened: no cursor and no border.
@@ -738,7 +744,7 @@ ShellRoot {
     view.selectMonitor(shell.service.transaction.draft.find(function (m) {
       return m.name === "DP-1"
     }).id)
-    shell.sh("rm -f \"$FOAMY_CALLS.textfail\"; cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && python3 -c 'import json; rows = json.load(open(\"monitors.json\")); json.dump([r for r in rows if r[\"name\"] != \"DP-1\"], open(\"monitors.json\", \"w\"))'", function () {
+    shell.sh("rm -f \"$FOAMY_CALLS.textfail\"; cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && \"${FOAMY_PYTHON:-/usr/bin/python3}\" -I -c 'import json; rows = json.load(open(\"monitors.json\")); json.dump([r for r in rows if r[\"name\"] != \"DP-1\"], open(\"monitors.json\", \"w\"))'", function () {
       pick(view, "resolution", "1280x720")
       check(shows(view, "resolution", "1280x720"), "the picked resolution shows while the helper takes it")
       until(function () {
@@ -1041,12 +1047,18 @@ ShellRoot {
   function gtkErrorB() {
     var view = panel(0).popup.bodyItem
     eq(shell.service.gtkScale.error, "Remove duplicate GDK_SCALE settings from monitors.lua", "two GDK_SCALE settings are a GTK scale error")
-    shell.readsOn(shell.findText(view, view.tr(shell.service.gtkScale.error)), shell.cardColor(panel(0)), "the GTK scale error reads on the popup")
+    var gtkErrorLine = shell.findText(view, view.tr(shell.service.gtkScale.error))
+    shell.readsOn(gtkErrorLine, shell.cardColor(panel(0)), "the GTK scale error reads on the popup")
+    eq(gtkErrorLine && gtkErrorLine.Accessible.role, Accessible.AlertMessage, "GTK scale error uses Accessible.AlertMessage")
     shell.sh("mv " + shell.monitorsLuaKept + " " + shell.monitorsLua, function () {
       shell.service.refresh()
       until(function () {
         return shell.service.gtkScale.error === ""
-      }, "the GTK scale read again", scanErrorA)
+      }, "the GTK scale read again", function () {
+        var gtkNote = shell.findText(view, view.tr("Text and cursor size apply immediately. GTK scale is included in Save; reopen apps after keeping it."))
+        eq(gtkNote && gtkNote.Accessible.role, Accessible.StaticText, "GTK scale help note uses Accessible.StaticText when not an error")
+        scanErrorA()
+      })
     })
   }
   // A scan FluxCast fails (fakebin .scanfail): Wireless shows its reason in
@@ -1063,12 +1075,90 @@ ShellRoot {
   function scanErrorB() {
     var view = panel(0).popup.bodyItem
     eq(shell.service.wirelessError, "Wi-Fi Direct is off", "a failed scan gives FluxCast's reason")
-    shell.readsOn(shell.findText(view, view.tr(shell.service.wirelessError)), shell.cardColor(panel(0)), "the wireless error reads on the popup")
+    var wirelessErrLine = shell.findText(view, view.tr(shell.service.wirelessError))
+    shell.readsOn(wirelessErrLine, shell.cardColor(panel(0)), "the wireless error reads on the popup")
+    eq(wirelessErrLine && wirelessErrLine.Accessible.role, Accessible.AlertMessage, "wireless error uses Accessible.AlertMessage")
     shell.sh("rm -f \"$FOAMY_CALLS.scanfail\"", function () {
       panel(0).close()
       until(function () {
         return !shell.service.scanning
-      }, "no scan after the failed one", wifiA)
+      }, "no scan after the failed one", failedStartsA)
+    })
+  }
+
+  // ---- Single-settlement failed starts (running -> false without exited) ----
+  property int failedStartRefusals: 0
+  function countRefusal() {
+    shell.failedStartRefusals++
+  }
+  function failedStartsA() {
+    panel(0).open()
+    var view = panel(0).popup.bodyItem
+    view.setTab("Advanced")
+    dropdownIn(view.dropdownFor("textSize")).pickHoldMs = 600000
+    dropdownIn(view.dropdownFor("gtkScale")).pickHoldMs = 600000
+    shell.failedStartRefusals = 0
+    shell.service.error = ""
+    shell.service.commandRefused.connect(shell.countRefusal)
+    shell.sh("printf '#!/nonexistent-foamy-interpreter\\n' > \"$FOAMY_FAKEBIN/timeout\" && chmod +x \"$FOAMY_FAKEBIN/timeout\"", function () {
+      var size = view.dropdownFor("textSize").currentValue === "16" ? "20" : "16"
+      pick(view, "textSize", size)
+      wait.waitFor(function () {
+        return !shell.service.advancedBusy && shell.service.error === "Could not update advanced settings" && shell.failedStartRefusals === 1
+      }, 3000, function (ok) {
+        check(ok, "failed-start advancedProc settles and reports an error")
+        eq(shell.failedStartRefusals, 1, "failed-start advancedProc refuses the pick once")
+        check(shows(view, "textSize", view.dropdownFor("textSize").currentValue), "failed-start advancedProc restores the dropdown")
+        shell.sh("rm -f \"$FOAMY_FAKEBIN/timeout\" && mv \"$FOAMY_FAKEBIN/bash\" \"$FOAMY_FAKEBIN/bash.kept\" && printf '#!/nonexistent-foamy-interpreter\\n' > \"$FOAMY_FAKEBIN/bash\" && chmod +x \"$FOAMY_FAKEBIN/bash\"", failedStartsB)
+      })
+    })
+  }
+  function failedStartsB() {
+    var view = panel(0).popup.bodyItem
+    shell.failedStartRefusals = 0
+    shell.service.error = ""
+    pick(view, "gtkScale", "3")
+    shell.service.enqueue("status")
+    wait.waitFor(function () {
+      return displayIdle() && shell.failedStartRefusals === 1 && shell.service.error !== ""
+    }, 3000, function (ok) {
+      check(ok, "failed-start commandProc settles and drains queued commands")
+      eq(shell.failedStartRefusals, 1, "failed-start commandProc refuses the pick once")
+      eq(shell.service.helperUnavailable, false, "failed-start commandProc does not latch helperUnavailable")
+      check(shows(view, "gtkScale", view.dropdownFor("gtkScale").currentValue), "failed-start commandProc restores the dropdown")
+      shell.service.startWirelessScan()
+      wait.waitFor(function () {
+        return !shell.service.scanRunning && shell.service.wirelessScanState === "error"
+      }, 3000, failedStartsC)
+    })
+  }
+  function failedStartsC(scanOk) {
+    check(scanOk, "failed-start scanProc settles to error")
+    eq(shell.service.wirelessError, "Wireless display scan failed", "failed-start scanProc sets wirelessError")
+    shell.service.wirelessError = ""
+    shell.service.connectWirelessPeer({
+      address: "0A:0B:0C:0D:0E:0F"
+    }, "Den", "eDP-1")
+    wait.waitFor(function () {
+      return !shell.service.castRunning && shell.service.castPhase === "error"
+    }, 3000, function (castOk) {
+      check(castOk, "failed-start castProc settles to error")
+      eq(shell.service.wirelessError, "FluxCast failed", "failed-start castProc sets wirelessError")
+      var view = panel(0).popup.bodyItem
+      shell.service.commandRefused.disconnect(shell.countRefusal)
+      dropdownIn(view.dropdownFor("textSize")).pickHoldMs = 10000
+      dropdownIn(view.dropdownFor("gtkScale")).pickHoldMs = 10000
+      shell.service.commands = []
+      shell.service.statusPending = false
+      shell.service.error = ""
+      shell.service.wirelessError = ""
+      shell.service.castPhase = "idle"
+      shell.service.wirelessScanState = "idle"
+      panel(0).close()
+      shell.sh("mv \"$FOAMY_FAKEBIN/bash.kept\" \"$FOAMY_FAKEBIN/bash\"", function () {
+        shell.service.refresh()
+        until(displayIdle, "status after restoring bash", wifiA)
+      })
     })
   }
 
@@ -1360,27 +1450,89 @@ ShellRoot {
       eq(shell.service.wirelessScanState !== "error" && shell.service.wirelessScanState !== "scanning", true, "a stopped scan is no failure: " + shell.service.wirelessScanState)
       if (watchdog)
         watchdog.interval = 12000
-      // A cast that reaches the receiver ($FOAMY_CALLS.casting) runs when
-      // the last panel goes: the teardown must stop it.
-      shell.sh("rm -f \"$FOAMY_CALLS.stubborn\"; touch \"$FOAMY_CALLS.casting\"", function () {
-        shell.service.connectWirelessPeer({
-          address: "0A:0B:0C:0D:0E:0F"
-        }, "Den", "eDP-1")
+      scanDeadlineA()
+    })
+  }
+  // A scan that stalls while the popup stays open (and ignores SIGINT and
+  // SIGTERM, $FOAMY_CALLS.unkillable) hits the scan deadline, escalates to
+  // SIGKILL, keeps cached peers, and re-enables Scan without looping.
+  function scanDeadlineA() {
+    var deadline = shell.service.scanWatchdog
+    check(deadline !== undefined, "the scan has a deadline watchdog")
+    if (deadline)
+      deadline.interval = 600
+    if (shell.service.scanStopWatchdog)
+      shell.service.scanStopWatchdog.interval = 400
+    shell.sh("rm -f \"$FOAMY_CALLS.stubborn\"; touch \"$FOAMY_CALLS.unkillable\"", function () {
+      panel(1).open()
+      panel(1).popup.bodyItem.setTab("Wireless")
+      shell.mark("deadline-start", function () {
+        shell.service.startWirelessScan()
         until(function () {
-          return shell.service.castPhase === "casting"
-        }, "a cast before the teardown", castingA)
+          return shell.service.scanRunning && shell.loggedAfter("deadline-start", "fluxcast-ready")
+        }, "the stalled open-popup scan is ready", scanDeadlineB)
+      })
+    })
+  }
+  function scanDeadlineB() {
+    var view = panel(1).popup.bodyItem
+    eq(view.itemFor("scan").actionEnabled, false, "Scan is inert while the stalled scan runs")
+    wait.waitFor(function () {
+      return !shell.service.scanning
+    }, 5000, function (ok) {
+      check(ok, "a stalled scan while the popup stays open ends at its deadline")
+      eq(shell.service.wirelessScanState, "error", "a timed-out scan settles in error state")
+      eq(shell.service.wirelessError, "Wireless display scan failed", "a timed-out scan sets wirelessError")
+      eq(shell.service.wirelessPeers.length, 2, "a timed-out refresh preserves cached receivers")
+      eq(view.itemFor("scan").actionEnabled, true, "Scan button re-enables after a timed-out scan")
+      if (shell.service.scanWatchdog)
+        shell.service.scanWatchdog.interval = 20000
+      if (shell.service.scanStopWatchdog)
+        shell.service.scanStopWatchdog.interval = 12000
+      panel(1).close()
+      // Clean up if an unfixed run left the scan running, then test a cast
+      // whose FluxCast ignores both SIGINT and SIGTERM during teardown.
+      shell.sh("if [ -f \"$FOAMY_CALLS.unkillable.pid\" ]; then kill -9 \"$(cat \"$FOAMY_CALLS.unkillable.pid\")\" 2>/dev/null || true; fi; touch \"$FOAMY_CALLS.casting\"", function () {
+        until(function () {
+          return !shell.service.scanRunning
+        }, "no scan before the teardown cast", function () {
+          if (shell.service.castStopWatchdog)
+            shell.service.castStopWatchdog.interval = 400
+          shell.service.connectWirelessPeer({
+            address: "0A:0B:0C:0D:0E:0F"
+          }, "Den", "eDP-1")
+          until(function () {
+            return shell.service.castPhase === "casting"
+          }, "a cast before the teardown", castingA)
+        })
       })
     })
   }
   function castingA() {
     eq(shell.service.activelyCasting, true, "the cast reached the receiver")
     eq(panel(0).barGlyph.codePointAt(0), 0xf037a, "an active cast shows the multi-display glyph")
-    eq(panel(1).popup.bodyItem.wirelessPhaseLabel(), "Casting to Den", "the Wireless tab says what is shared")
+    panel(1).open()
+    var view = panel(1).popup.bodyItem
+    view.setTab("Wireless")
+    eq(view.wirelessPhaseLabel(), view.tr("Casting to %1", "Den"), "the Wireless tab says what is shared")
+    var castLine = shell.findNamed(view, "wirelessStatusLabel")
+    eq(castLine && castLine.text, view.tr("Casting to %1", "Den"), "wireless status label shows the active cast")
+    eq(castLine && castLine.Accessible.role, Accessible.StaticText, "active cast status uses Accessible.StaticText")
+    shell.service.applyCastEvent('{"type":"phase","phase":"error","detail":"FluxCast failed"}')
+    var liveCastErr = shell.findText(view, view.tr("FluxCast failed"))
+    check(liveCastErr !== null && Qt.colorEqual(liveCastErr.color, view.errorColor), "a live cast error uses errorColor while castRunning is true")
+    shell.readsOn(liveCastErr, shell.cardColor(panel(1)), "a live cast error reads on the popup")
+    eq(liveCastErr && liveCastErr.Accessible.role, Accessible.AlertMessage, "a live cast error uses Accessible.AlertMessage")
+    shell.service.applyCastEvent('{"type":"phase","phase":"casting","detail":"Desktop and audio are being shared"}')
+    panel(1).close()
     shell.mark("teardown-start", function () {
       shell.panelCount = 0
-      until(function () {
+      wait.waitFor(function () {
         return shell.service.teardowns === 1 && !shell.service.scanRunning && !shell.service.castRunning
-      }, "the teardown", stepEight)
+      }, 8000, function (ok) {
+        check(ok, "teardown stops an unkillable cast via castStopWatchdog SIGKILL escalation")
+        stepEight()
+      })
     })
   }
 
@@ -1401,14 +1553,27 @@ ShellRoot {
     })
   }
 
-  // Runs a shell script; then() (optional) once it has exited.
+  // Runs a shell script; fails a check when it does not exit 0, then calls then().
   function sh(script, then) {
-    var p = Qt.createQmlObject('import Quickshell.Io; Process {}', shell)
-    if (then)
-      p.exited.connect(function () {
+    var p = Qt.createQmlObject('import Quickshell.Io; Process { stderr: StdioCollector { waitForEnd: true } }', shell)
+    var settled = false
+    function done(code, started) {
+      if (settled)
+        return
+      settled = true
+      if (code !== 0)
+        shell.check(false, "sh failed (" + (started ? "exit " + code : "not started") + "): " + script.split("\n")[0] + (p.stderr.text ? " — " + String(p.stderr.text).trim() : ""))
+      if (then)
         then()
-      })
-    p.command = ["sh", "-c", script]
+    }
+    p.exited.connect(function (code) {
+      done(code, true)
+    })
+    p.runningChanged.connect(function () {
+      if (!p.running)
+        done(127, false)
+    })
+    p.command = ["sh", "-e", "-c", script]
     p.running = true
   }
 

@@ -80,9 +80,11 @@ def helper():
 
 
 # FAKE_MODE: "print" (write FAKE_OUTPUT, exit FAKE_EXIT), "hold" (write it,
-# then run until SIGINT or SIGTERM) or "stubborn" (like hold, but only a
+# then run until SIGINT or SIGTERM), "stubborn" (like hold, but only a
 # SIGTERM ends it; it also starts a child in its process group that logs
-# "grandchild-ready" once its handler is in place, then the SIGTERM it gets).
+# "grandchild-ready" once its handler is in place, then the SIGTERM it gets),
+# or "unkillable" (ignores both SIGINT and SIGTERM, as does its grandchild, so
+# only SIGKILL of the process group ends them).
 FAKE_FLUXCAST = r"""
 import os, signal, subprocess, sys, time
 log = os.environ["FAKE_LOG"]
@@ -95,6 +97,8 @@ write("ids", os.getpid(), os.getpgid(0), os.getsid(0), os.getppid())
 mode = os.environ.get("FAKE_MODE", "print")
 def on_signal(number, _frame):
     write("signal", number)
+    if mode == "unkillable":
+        return
     if mode == "stubborn" and number == signal.SIGINT:
         return
     sys.exit(0)
@@ -106,12 +110,19 @@ if mode == "stubborn":
         "signal.signal(signal.SIGTERM, stop)\n"
         "with open(sys.argv[1], 'a') as s: s.write('grandchild-ready\\n')\n"
         "while True: time.sleep(0.05)\n", log])
+elif mode == "unkillable":
+    subprocess.Popen([sys.executable, "-I", "-c", "import os, signal, sys, time\n"
+        "def keep(n, *_):\n with open(sys.argv[1], 'a') as s: s.write(f'grandchild\\tsignal\\t{n}\\n')\n"
+        "signal.signal(signal.SIGINT, keep)\n"
+        "signal.signal(signal.SIGTERM, keep)\n"
+        "with open(sys.argv[1], 'a') as s: s.write(f'grandchild-id\\t{os.getpid()}\\ngrandchild-ready\\n')\n"
+        "while True: time.sleep(0.05)\n", log])
 output = os.environ.get("FAKE_OUTPUT")
 if output:
     sys.stdout.write(open(output, encoding="utf-8").read())
     sys.stdout.flush()
 write("ready")
-if mode in ("hold", "stubborn"):
+if mode in ("hold", "stubborn", "unkillable"):
     while True:
         time.sleep(0.05)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -662,6 +673,52 @@ class Bridge(unittest.TestCase):
         while time.monotonic() < deadline and '"exit"' not in events.read_text():
             time.sleep(0.05)
         self.assertEqual(self.events(events.read_text())[-1], {"type": "exit", "expected": True, "code": 0})
+
+    def assert_dead(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                if "zombie" in status:
+                    return
+            except FileNotFoundError:
+                return
+            time.sleep(0.02)
+        self.fail(f"process {pid} survived SIGKILL escalation")
+
+    def test_stalled_scan_times_out_and_kills_process_group(self):
+        result = self.run_bridge("scan", "--timeout", "1", FAKE_MODE="unkillable")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": False, "error": translated("Wireless display scan failed"), "peers": []},
+        )
+        child_pid = int(self.lines("ids")[0][1])
+        grandchild_pid = int(self.lines("grandchild-id")[0][1])
+        self.assert_dead(child_pid)
+        self.assert_dead(grandchild_pid)
+
+    def test_stop_escalates_to_sigkill_when_sigterm_is_ignored(self):
+        bridge = self.start("cast", "--peer", "AA:BB:CC:DD:EE:FF", "--monitor", "DP-1", FAKE_MODE="unkillable")
+        self.wait_for("ready")
+        self.wait_for("grandchild-ready")
+        child_pid = int(self.lines("ids")[0][1])
+        grandchild_pid = int(self.lines("grandchild-id")[0][1])
+        bridge.send_signal(signal.SIGTERM)
+        self.wait_for("signal", count=1)
+        self.assertEqual(self.lines("signal"), [["signal", str(int(signal.SIGINT))]])
+        bridge.send_signal(signal.SIGTERM)
+        self.wait_for("signal", count=2)
+        self.wait_for("grandchild", count=1)
+        self.assertEqual(
+            self.lines("signal"), [["signal", str(int(signal.SIGINT))], ["signal", str(int(signal.SIGTERM))]]
+        )
+        bridge.send_signal(signal.SIGTERM)
+        stdout, _ = bridge.communicate(timeout=5)
+        self.assertEqual(bridge.returncode, 0)
+        self.assertEqual(self.events(stdout)[-1], {"type": "exit", "expected": True, "code": -9})
+        self.assert_dead(child_pid)
+        self.assert_dead(grandchild_pid)
 
 
 if __name__ == "__main__":

@@ -151,11 +151,10 @@ def calls_failures(lines):
         failures.append("the scene never reached the teardown")
     elif "teardown-done" not in lines:
         failures.append("the scene never finished the teardown")
-    elif not any(
-        line.startswith("fluxcast-signal\t")
-        for line in lines[lines.index("teardown-start") + 1 : lines.index("teardown-done")]
-    ):
-        failures.append("the teardown did not stop the running cast")
+    else:
+        between = lines[lines.index("teardown-start") + 1 : lines.index("teardown-done")]
+        if "fluxcast-ignored\t2" not in between or "fluxcast-ignored\t15" not in between:
+            failures.append(f"the teardown did not escalate SIGINT -> SIGTERM -> SIGKILL: {between}")
     return failures
 
 
@@ -191,6 +190,7 @@ def run(host, lang, theme="dark"):
         PATH=f"{fake}:{r.env['PATH']}",
         FOAMY_CALLS=str(calls),
         FOAMY_FAKEBIN=str(fake),
+        FOAMY_PYTHON=os.path.realpath(sys.executable),
         # The scene checks that the dim red is in effect.
         FOAMY_THEME=Path(theme).stem,
     )
@@ -219,6 +219,11 @@ def run(host, lang, theme="dark"):
         failures.append("the hung brightness command never ran")
     elif Path("/proc", hang_pid.read_text().strip()).exists():
         failures.append("the hung brightness command outlived its deadline")
+    unkillable_pid = Path(str(calls) + ".unkillable.pid")
+    if not unkillable_pid.exists():
+        failures.append("the unkillable FluxCast never ran")
+    elif Path("/proc", unkillable_pid.read_text().strip()).exists():
+        failures.append("the unkillable FluxCast survived SIGKILL escalation")
     ok = "FOAMY DONE" in log and not failures
     print(
         f"{'PASS' if ok else 'FAIL'} runtime {host} {lang} {Path(theme).stem}: {result}; "

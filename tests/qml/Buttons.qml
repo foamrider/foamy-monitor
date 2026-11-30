@@ -332,11 +332,24 @@ ShellRoot {
   // copy of tests/qml/Runtime.qml's setPhase ("testing" gets a stand-in
   // worker, "idle" ends it).
   function setPhase(phase, then) {
-    var p = Qt.createQmlObject('import Quickshell.Io; Process {}', shell)
-    p.exited.connect(function () {
+    var p = Qt.createQmlObject('import Quickshell.Io; Process { stderr: StdioCollector { waitForEnd: true } }', shell)
+    var settled = false
+    function done(code, started) {
+      if (settled)
+        return
+      settled = true
+      if (code !== 0)
+        shell.check(false, "setPhase failed (" + (started ? "exit " + code : "not started") + ")" + (p.stderr.text ? ": " + String(p.stderr.text).trim() : ""))
       then()
+    }
+    p.exited.connect(function (code) {
+      done(code, true)
     })
-    p.command = ["python3", "-c", "import fcntl, json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "lock = open(os.path.join(os.path.dirname(p), 'state.lock'), 'a')\n" + "fcntl.flock(lock, fcntl.LOCK_EX)\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase=phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='buttons-trial', workerPid=0)\n" + "s.pop('decision', None)\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'worker', '--token', 'buttons-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "with open(p + '.tmp', 'w') as out:\n" + "    json.dump(s, out)\n" + "os.replace(p + '.tmp', p)\n", service.statePath, phase]
+    p.runningChanged.connect(function () {
+      if (!p.running)
+        done(127, false)
+    })
+    p.command = [Quickshell.env("FOAMY_PYTHON") || "/usr/bin/python3", "-I", "-c", "import fcntl, json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "lock = open(os.path.join(os.path.dirname(p), 'state.lock'), 'a')\n" + "fcntl.flock(lock, fcntl.LOCK_EX)\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase=phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='buttons-trial', workerPid=0)\n" + "s.pop('decision', None)\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(120)', 'worker', '--token', 'buttons-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "with open(p + '.tmp', 'w') as out:\n" + "    json.dump(s, out)\n" + "os.replace(p + '.tmp', p)\n", service.statePath, phase]
     p.running = true
   }
 

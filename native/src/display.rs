@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::child::Bounded;
 use foamy_helper::fs::{ensure_private_dir, read_file_limited, write_atomic};
-use foamy_helper::lock::FileLock;
+use foamy_helper::lock::{FileLock, runtime_dir};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -48,6 +48,8 @@ const EDITABLE: [&str; 9] = [
 const ACTIVE: [&str; 4] = ["applying", "testing", "saving", "reverting"];
 /// Per run of a system tool, as before.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wait for `state.lock` or `trial.lock` before failing explicitly.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the old helper did not have: tool output, files read, a request.
 const TOOL_OUTPUT: usize = 8 << 20;
 const FILE_LIMIT: u64 = 16 << 20;
@@ -417,17 +419,35 @@ impl Store {
             .unwrap_or_else(|| OsString::from("default"));
         let digest = Sha256::digest(signature.as_bytes());
         let session: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        let runtime = env_path("XDG_RUNTIME_DIR").unwrap_or_else(|| {
-            PathBuf::from(format!("/tmp/foamy-{}", rustix::process::getuid().as_raw()))
-        });
-        let directory = runtime.join(format!("foamy-monitor-{session}"));
-        ensure_private_dir(&directory).map_err(|e| e.to_string())?;
+        let name = format!("foamy-monitor-{session}");
+        let directory = match runtime_dir(&name) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let fallback = PathBuf::from(format!(
+                    "/tmp/foamy-{}",
+                    rustix::process::geteuid().as_raw()
+                ));
+                ensure_private_dir(&fallback).map_err(|e| e.to_string())?;
+                let directory = fallback.join(&name);
+                ensure_private_dir(&directory).map_err(|e| e.to_string())?;
+                directory
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let path = directory.join("state.json");
         Ok(Store { directory, path })
     }
 
     fn lock(&self, name: &str) -> Result<FileLock, String> {
-        FileLock::exclusive(&self.directory.join(name)).map_err(|e| e.to_string())
+        let path = self.directory.join(name);
+        match FileLock::exclusive_within(&path, LOCK_TIMEOUT) {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(format!(
+                "Could not read display settings: timed out waiting for {}",
+                path.display()
+            )),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn read(&self) -> Result<State, String> {

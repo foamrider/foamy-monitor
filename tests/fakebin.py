@@ -8,7 +8,9 @@ live session, displays or DDC buses.
 """
 
 import json
+import os
 import stat
+import sys
 from pathlib import Path
 
 
@@ -135,7 +137,16 @@ def stop(number, _frame):
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
-if os.path.exists(os.environ["FOAMY_CALLS"] + ".stubborn"):
+if os.path.exists(os.environ["FOAMY_CALLS"] + ".unkillable"):
+    # A FluxCast that ignores both SIGINT and SIGTERM: only SIGKILL ends it.
+    def ignore(number, _frame):
+        with open(os.environ["FOAMY_CALLS"], "a") as log:
+            log.write("fluxcast-ignored\\t%d\\n" % number)
+    signal.signal(signal.SIGINT, ignore)
+    signal.signal(signal.SIGTERM, ignore)
+    with open(os.environ["FOAMY_CALLS"] + ".unkillable.pid", "w") as pid:
+        pid.write(str(os.getpid()))
+elif os.path.exists(os.environ["FOAMY_CALLS"] + ".stubborn"):
     # A FluxCast that ignores its cleanup signal (SIGINT): only SIGTERM ends it.
     def ignore(number, _frame):
         with open(os.environ["FOAMY_CALLS"], "a") as log:
@@ -168,10 +179,14 @@ exec /usr/bin/bash "$@"
         # The helper checks for ffmpeg before a cast; this keeps the machine's
         # own ffmpeg (or its absence) out of the runtime tests.
         "ffmpeg": "#!/bin/sh\nexit 0\n",
+        # Bare `python3` on PATH hits mise shims in developer shells; runtime
+        # scenes must use $FOAMY_PYTHON instead, and the plugin itself is Rust.
+        "python3": "#!/bin/sh\necho 'bare python3 on PATH (use FOAMY_PYTHON)' >&2\nexit 99\n",
     }
+    shebang = f"#!{os.path.realpath(sys.executable)} -I\n"
     for name, body in scripts.items():
         path = directory / name
-        text = body if body.startswith("#!") else "#!/usr/bin/python3\n" + body.replace("BRIGHTNESS", str(brightness))
+        text = body if body.startswith("#!") else shebang + body.replace("BRIGHTNESS", str(brightness))
         path.write_text(text)
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return directory

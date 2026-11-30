@@ -150,6 +150,8 @@ Singleton {
     commandProc.payload = next.payload
     commandProc.serial = next.serial
     commandProc.requester = next.requester
+    commandProc.pending = true
+    commandProc.answered = false
     commandProc.command = helper([next.action])
     if (next.action === "status")
       statusRuns++
@@ -255,27 +257,46 @@ Singleton {
     property var payload: ({})
     property int serial: 0
     property var requester: null
+    property bool pending: false
+    property bool answered: false
+  }
+  function finishCommand(code, started) {
+    if (!commandProc.pending)
+      return
+    commandProc.pending = false
+    if (started && FoamyNative.unavailable(code)) {
+      root.markUnavailable()
+      if (!commandProc.answered && commandProc.action !== "status")
+        root.commandRefused(commandProc.action, commandProc.payload, commandProc.serial, commandProc.requester)
+      return
+    }
+    if (!started) {
+      const detail = "helper did not start"
+      root.commandFailed("Could not read display settings: " + detail, commandProc.action, commandProc.payload, commandProc.serial, commandProc.requester)
+    } else if (code && commandError.text) {
+      root.error = String(commandError.text).trim()
+    }
+    Qt.callLater(root.flushCommands)
   }
   property CommandProcess commandProc: CommandProcess {
     stdinEnabled: true
     onStarted: write(JSON.stringify(payload) + "\n")
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.acceptResult(text, root.commandProc.action, root.commandProc.payload, root.commandProc.serial, root.commandProc.requester)
+      onStreamFinished: {
+        root.commandProc.answered = true
+        root.acceptResult(text, root.commandProc.action, root.commandProc.payload, root.commandProc.serial, root.commandProc.requester)
+      }
     }
     stderr: StdioCollector {
       id: commandError
       waitForEnd: true
     }
     onExited: function (code) {
-      if (FoamyNative.unavailable(code)) {
-        root.markUnavailable()
-        return
-      }
-      if (code && commandError.text)
-        root.error = String(commandError.text).trim()
-      Qt.callLater(root.flushCommands)
+      root.finishCommand(code, true)
     }
+    onRunningChanged: if (!running)
+      root.finishCommand(127, false)
   }
 
   // Draft and trial changes from any instance (or the detached worker) land
@@ -526,6 +547,7 @@ Singleton {
     }
     advancedProc.serial = serial || 0
     advancedProc.requester = requester || null
+    advancedProc.pending = true
     advancedProc.running = true
   }
   function setTextSize(value, serial, requester) {
@@ -544,6 +566,7 @@ Singleton {
     }
     advancedProc.serial = serial || 0
     advancedProc.requester = requester || null
+    advancedProc.pending = true
     advancedProc.running = true
   }
   // gsettings, hyprctl and the text-size script finish in well under a
@@ -561,21 +584,29 @@ Singleton {
       }
     }
   }
+  function finishAdvanced(code, started) {
+    if (!advancedProc.pending)
+      return
+    advancedProc.pending = false
+    if (code) {
+      root.error = (started ? String(advancedError.text).trim() : "") || "Could not update advanced settings"
+      root.advancedFailure = root.error
+      root.commandRefused(advancedProc.action, advancedProc.payload, advancedProc.serial, advancedProc.requester)
+    } else {
+      root.clearFailure("advancedFailure")
+    }
+    root.refresh()
+  }
   property CommandProcess advancedProc: CommandProcess {
     stderr: StdioCollector {
       id: advancedError
       waitForEnd: true
     }
     onExited: function (code) {
-      if (code) {
-        root.error = String(advancedError.text).trim() || "Could not update advanced settings"
-        root.advancedFailure = root.error
-        root.commandRefused(action, payload, serial, requester)
-      } else {
-        root.clearFailure("advancedFailure")
-      }
-      root.refresh()
+      root.finishAdvanced(code, true)
     }
+    onRunningChanged: if (!running)
+      root.finishAdvanced(127, false)
   }
 
   // ---- Identify -----------------------------------------------------------
@@ -609,6 +640,7 @@ Singleton {
   property string castMonitor: ""
   property bool castExpectedStop: false
   property bool wirelessScanExpectedStop: false
+  property bool wirelessScanTimedOut: false
   // A receiver picked during a refresh: the scan stops first, then it casts.
   property var pendingCast: null
   // preview/Preview.qml only: the scanning look without a FluxCast process.
@@ -649,24 +681,32 @@ Singleton {
   function checkWireless() {
     if (!active || helperUnavailable || dependenciesProc.running || scanProc.running || castProc.running)
       return
+    dependenciesProc.pending = true
     dependenciesProc.running = true
   }
   function startWirelessScan() {
     if (!active || helperUnavailable || scanProc.running || castProc.running || missingPackages.length)
       return
     wirelessScanExpectedStop = false
+    wirelessScanTimedOut = false
     wirelessError = ""
     wirelessScanState = "scanning"
     wirelessScanRuns++
+    scanProc.pending = true
     scanProc.command = helper(["scan", "--timeout", "8"])
+    scanWatchdog.restart()
     scanProc.running = true
   }
   function cancelWirelessScan() {
     if (!scanProc.running || wirelessScanExpectedStop)
       return
     wirelessScanExpectedStop = true
-    scanProc.signal(15)
-    scanStopWatchdog.restart()
+    scanWatchdog.stop()
+    if (!wirelessScanTimedOut) {
+      scanStopWatchdog.stage = 0
+      scanProc.signal(15)
+      scanStopWatchdog.restart()
+    }
   }
   function connectWirelessPeer(peer, label, monitor) {
     if (!active || helperUnavailable || !peer || castProc.running || missingPackages.length)
@@ -692,6 +732,7 @@ Singleton {
     castPhase = "starting"
     castDetail = ""
     wirelessError = ""
+    castProc.pending = true
     castProc.command = helper(["cast", "--peer", peer.address, "--monitor", monitor, "--output-res", "1920x1080", "--fps", "30", "--bitrate", "4M", "--timeout", "8"])
     castProc.running = true
   }
@@ -709,6 +750,7 @@ Singleton {
       return
     castExpectedStop = true
     castPhase = "stopping"
+    castStopWatchdog.stage = 0
     castProc.signal(15)
     castStopWatchdog.restart()
   }
@@ -744,11 +786,25 @@ Singleton {
     wirelessScanState = merged.length ? "results" : "empty"
   }
 
-  property Process dependenciesProc: Process {
+  component TrackedProcess: Process {
+    property bool pending: false
+  }
+  component StopWatchdog: Timer {
+    property int stage: 0
+    repeat: true
+  }
+  property TrackedProcess dependenciesProc: TrackedProcess {
     command: root.helper(["check"])
     onExited: function (code) {
+      pending = false
       if (FoamyNative.unavailable(code))
         root.markUnavailable()
+    }
+    onRunningChanged: if (!running && pending) {
+      pending = false
+      root.wirelessError = "Wireless display scan failed"
+      root.wirelessScanState = "error"
+      root.startPendingCast()
     }
     stdout: StdioCollector {
       waitForEnd: true
@@ -778,75 +834,117 @@ Singleton {
     running: root.wirelessWanted && root.missingPackages.length > 0
     onTriggered: root.checkWireless()
   }
-  property Process scanProc: Process {
+  function finishScan(code, started) {
+    if (!scanProc.pending)
+      return
+    scanProc.pending = false
+    scanWatchdog.stop()
+    scanStopWatchdog.stop()
+    scanStopWatchdog.stage = 0
+    const expected = wirelessScanExpectedStop
+    const timedOut = wirelessScanTimedOut
+    wirelessScanExpectedStop = false
+    wirelessScanTimedOut = false
+    if (started && FoamyNative.unavailable(code)) {
+      markUnavailable()
+      wirelessScanState = "error"
+      return
+    }
+    if (expected) {
+      wirelessScanState = !wirelessScannedAt ? "idle" : wirelessPeers.length ? "results" : "empty"
+      if (startPendingCast())
+        return
+      // A quick reopen may have happened before the old process stopped.
+      if (wirelessWanted && wirelessOpenAction() !== "keep")
+        Qt.callLater(checkWireless)
+      return
+    }
+    if (!started || timedOut || wirelessScanState === "scanning") {
+      wirelessScanState = "error"
+      wirelessError = "Wireless display scan failed"
+    }
+  }
+  property TrackedProcess scanProc: TrackedProcess {
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (!root.wirelessScanExpectedStop && !root.helperUnavailable)
+      onStreamFinished: if (!root.wirelessScanExpectedStop && !root.wirelessScanTimedOut && !root.helperUnavailable)
         root.acceptWirelessScan(text)
     }
     onExited: function (code) {
-      root.scanStopWatchdog.stop()
-      if (FoamyNative.unavailable(code)) {
-        root.markUnavailable()
-        root.wirelessScanState = "error"
-        root.wirelessScanExpectedStop = false
-        return
-      }
-      if (root.wirelessScanExpectedStop) {
-        root.wirelessScanExpectedStop = false
-        root.wirelessScanState = !root.wirelessScannedAt ? "idle" : root.wirelessPeers.length ? "results" : "empty"
-        if (root.startPendingCast())
-          return
-        // A quick reopen may have happened before the old process stopped.
-        if (root.wirelessWanted && root.wirelessOpenAction() !== "keep")
-          Qt.callLater(root.checkWireless)
-        return
-      }
-      if (root.wirelessScanState === "scanning") {
-        root.wirelessScanState = "error"
-        root.wirelessError = "Wireless display scan failed"
-      }
+      root.finishScan(code, true)
+    }
+    onRunningChanged: if (!running)
+      root.finishScan(127, false)
+  }
+  function finishCast(code, started) {
+    if (!castProc.pending)
+      return
+    castProc.pending = false
+    castStopWatchdog.stop()
+    castStopWatchdog.stage = 0
+    const expected = castExpectedStop
+    castExpectedStop = false
+    if (started && FoamyNative.unavailable(code)) {
+      markUnavailable()
+      castPhase = "error"
+      return
+    }
+    if (expected) {
+      castPhase = "idle"
+      castDetail = ""
+    } else if (!started) {
+      castPhase = "error"
+      castDetail = "FluxCast failed"
+      wirelessError = "FluxCast failed"
+    } else if (castPhase !== "idle" && castPhase !== "error") {
+      castPhase = "error"
+      castDetail = "Cast ended (" + code + ")"
+      wirelessError = castDetail
     }
   }
-  property Process castProc: Process {
+  property TrackedProcess castProc: TrackedProcess {
     stdout: SplitParser {
       onRead: function (line) {
         root.applyCastEvent(line)
       }
     }
     onExited: function (code) {
-      root.castStopWatchdog.stop()
-      if (FoamyNative.unavailable(code)) {
-        root.markUnavailable()
-        root.castPhase = "error"
-        root.castExpectedStop = false
+      root.finishCast(code, true)
+    }
+    onRunningChanged: if (!running)
+      root.finishCast(127, false)
+  }
+  // Backstop behind the helper's own 15 s scan deadline while the popup stays open.
+  property Timer scanWatchdog: Timer {
+    interval: 20000
+    onTriggered: {
+      if (!root.scanProc.running || root.wirelessScanExpectedStop || root.wirelessScanTimedOut)
         return
-      }
-      if (root.castExpectedStop) {
-        root.castPhase = "idle"
-        root.castDetail = ""
-      } else if (root.castPhase !== "idle" && root.castPhase !== "error") {
-        root.castPhase = "error"
-        root.wirelessError = "Cast ended (" + code + ")"
-      }
-      root.castExpectedStop = false
+      root.wirelessScanTimedOut = true
+      root.scanStopWatchdog.stage = 0
+      root.scanProc.signal(15)
+      root.scanStopWatchdog.restart()
     }
   }
-  // The first stop is a SIGINT to FluxCast, whose own cleanup stops its media
-  // processes (up to 5 s each) and the Wi-Fi Direct group. Still running
-  // after 12 s: ask the bridge again, which then SIGTERMs FluxCast's group.
-  property Timer castStopWatchdog: Timer {
-    interval: 12000
-    onTriggered: if (root.castProc.running)
-      root.castProc.signal(15)
+  // Stop escalation: the first stop sent SIGINT to FluxCast; stage 1 asks the
+  // bridge for SIGTERM of FluxCast's group, stage 2 for SIGKILL of FluxCast's
+  // group, and stage 3 SIGKILLs the bridge itself if it still has not exited.
+  function escalateStop(proc, watchdog) {
+    if (!proc.running) {
+      watchdog.stop()
+      watchdog.stage = 0
+      return
+    }
+    watchdog.stage++
+    proc.signal(watchdog.stage >= 3 ? 9 : 15)
   }
-  // The same for a scan: a FluxCast that ignores the SIGINT, or hangs past
-  // its --wfd-timeout, would otherwise keep Wireless scanning (and the
-  // Wi-Fi Direct device busy) until the shell reloads.
-  property Timer scanStopWatchdog: Timer {
+  property StopWatchdog castStopWatchdog: StopWatchdog {
     interval: 12000
-    onTriggered: if (root.scanProc.running)
-      root.scanProc.signal(15)
+    onTriggered: root.escalateStop(root.castProc, root.castStopWatchdog)
+  }
+  property StopWatchdog scanStopWatchdog: StopWatchdog {
+    interval: 12000
+    onTriggered: root.escalateStop(root.scanProc, root.scanStopWatchdog)
   }
 
   // ---- Lifecycle ----------------------------------------------------------
@@ -869,14 +967,15 @@ Singleton {
     brightnessAfterRead = ({})
     identifyVisible = false
     if (castProc.running) {
-      castExpectedStop = true
-      castProc.signal(15)
+      stopCast()
+      if (!castStopWatchdog.running)
+        castStopWatchdog.restart()
     }
     pendingCast = null
     if (scanProc.running) {
-      wirelessScanExpectedStop = true
-      scanProc.signal(15)
-      scanStopWatchdog.restart()
+      cancelWirelessScan()
+      if (!scanStopWatchdog.running)
+        scanStopWatchdog.restart()
     }
   }
   Component.onDestruction: teardown()
