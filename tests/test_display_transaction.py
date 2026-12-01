@@ -120,6 +120,8 @@ if args[0]=='monitors': print(rows if isinstance(rows, str) else json.dumps(rows
 elif args[0]=='configerrors': print(errors.read_text() if errors.exists() else os.environ.get('TEST_CONFIG_ERRORS', ''))
 elif args[0]=='eval' and os.environ.get('TEST_EVAL_ERROR'):
     print('error: rejected by the test compositor')
+elif args[0]=='reload' and os.environ.get('TEST_RELOAD_ERROR'):
+    sys.exit('reload refused')
 elif args[0] in ('eval','reload'):
     if args[0]=='eval': source=args[1]
     else: source=(Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').read_text()
@@ -1486,6 +1488,18 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), self.original)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
         self.assertEqual(result["gtkScale"]["value"], 1)
+
+    def test_failed_reload_after_keep_restores_live_monitor_and_gtk_scales(self):
+        self.c.env["TEST_RELOAD_ERROR"] = "1"
+        self.start()
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1.25)
+        self.assertTrue(self.call("keep", {"token": self.token})["ok"])
+        state = self.wait_phase("idle")["state"]
+        self.assertEqual(self.config.read_text(), self.original)
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
+        self.assertEqual(json.loads(self.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+        self.assertEqual(state["errorReason"], "reload refused")
+        self.assertEqual(state["errorProblems"], [translated("Could not restore displays: reload refused")])
 
     def test_gtk_only_keep_and_discard_preserve_monitor_rules(self):
         displays = self.displays.read_text()

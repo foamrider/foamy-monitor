@@ -951,12 +951,15 @@ fn revert(
                 ));
             }
         }
-        if trial.monitor_changes {
-            rollback(snapshot)?;
-        }
         Ok(())
     })();
     if let Err(error) = restored {
+        problems.push(format!("Could not restore displays: {error}"));
+    }
+    // A failed config restore or reload must not leave the live trial applied.
+    if trial.monitor_changes
+        && let Err(error) = rollback(snapshot)
+    {
         problems.push(format!("Could not restore displays: {error}"));
     }
     if applied_gtk && let Err(error) = restore_gtk_scale(&trial.gtk_base, &trial.environment_before)

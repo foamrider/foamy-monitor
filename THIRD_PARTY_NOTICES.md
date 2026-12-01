@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-monitor-helper`
 
-- `bin/aarch64/foamy-monitor-helper`: sha256 `701b546e2ddcd25d269db667776740fc65cad951aa870052f17809e9ce8bbdc2`
-- `bin/x86_64/foamy-monitor-helper`: sha256 `57c5ba921acd15765fad21c2ecf41536adb01302098639b05e6f8a5828cda49b`
-- `native/native.pin`: source `7163a94dbb9a01eda721ee15a065c29b6123396316f3446143607c6f2c828560`, toolchain 1.99.1
+- `bin/aarch64/foamy-monitor-helper`: sha256 `8f5dda69ac55bea10570c5ee67e2275c9a23656ba982c00438824da5c53fba34`
+- `bin/x86_64/foamy-monitor-helper`: sha256 `8e76ad7a05e8aac24620e3be92028e83a304574dd2ffe8459080de64ec508740`
+- `native/native.pin`: source `fb0e0575b5e0d2d3fffec9c3d61ce91205d429857ab57acf6e06205b35c21ad2`, toolchain 1.99.1
 
 ### Crates linked into `foamy-monitor-helper`
 
