@@ -13,6 +13,7 @@ bin/<arch>/foamy-monitor-helper), e.g.
   FOAMY_HELPER='["/abs/bin/aarch64/foamy-monitor-helper"]' python3 -I tests/test_display_transaction.py
 """
 
+import fcntl
 import json
 import os
 import platform
@@ -1227,6 +1228,36 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
         self.assertEqual(self.config.read_text(), self.original)
         self.assertEqual(json.loads(self.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+
+    def assert_worker_restores_without_status(self, timeout=7):
+        # A status call can run recovery itself. Observe only the fake hardware.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                scale = json.loads(self.displays.read_text())[0]["scale"]
+                gtk = json.loads(self.gtk_environment.read_text())
+            except json.JSONDecodeError:
+                continue  # The compositor double is writing its reply.
+            if scale == 1 and gtk == dict.fromkeys(("compositor", "systemd", "dbus"), "1"):
+                return
+            time.sleep(0.05)
+        self.fail("the detached worker left the trial display or GTK scale applied")
+
+    def test_worker_restores_while_state_lock_is_held(self):
+        result = self.start()
+        with Path(result["statePath"]).with_name("state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_worker_restores_without_status(max(0, result["state"]["deadline"] - time.time()) + 7)
+
+    def test_worker_restores_when_trial_state_becomes_unreadable(self):
+        result = self.start()
+        Path(result["statePath"]).write_text("{broken")
+        self.assert_worker_restores_without_status()
+
+    def test_worker_restores_when_reverting_phase_cannot_be_written(self):
+        result = self.start()
+        self.edit_state(result, revision="broken", decision="revert")
+        self.assert_worker_restores_without_status()
 
     def test_worker_is_detached_in_its_own_session(self):
         ident = self.call("status")["state"]["draft"][0]["id"]

@@ -69,6 +69,9 @@ if args[:1] == ["monitors"]:
     print(snapshot)
 elif args[:1] == ["configerrors"]:
     pass
+elif args[:1] == ["setcursor"] and os.path.exists(os.environ["FOAMY_CALLS"] + ".hyprcursorfail"):
+    sys.stderr.write("setcursor refused\\n")
+    sys.exit(1)
 elif args[:1] in (["eval"], ["reload"], ["setcursor"]):
     print("ok")
 """,
@@ -108,7 +111,14 @@ print(open(level).read().strip() if os.path.exists(level) else "%d" % BRIGHTNESS
 if sys.argv[1:2] == ["set"] and os.path.exists(os.environ["FOAMY_CALLS"] + ".cursorfail"):
     sys.stderr.write("cursor size refused\\n")
     sys.exit(1)
-print("24" if "cursor-size" in sys.argv else "'Adwaita'")
+size = os.environ["FOAMY_CALLS"] + ".cursor-size"
+if sys.argv[1:2] == ["set"]:
+    with open(size, "w") as out:
+        out.write(sys.argv[-1])
+elif "cursor-size" in sys.argv:
+    print(open(size).read() if os.path.exists(size) else "24")
+else:
+    print("'Adwaita'")
 """,
         "omarchy-display-text-size": LOGGER
         + """

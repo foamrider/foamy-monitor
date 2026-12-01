@@ -86,6 +86,7 @@
   "This plugin's helper isn't available for this CPU.": "Hjelpeprogrammet til denne utvidelsen er ikke tilgjengelig for denne prosessoren.",
   "Could not read GTK scale": "Kunne ikke lese GTK-skaleringen",
   "Could not set brightness": "Kunne ikke endre lysstyrken",
+  "Cursor size saved, but Hyprland could not apply it.": "Markørstørrelsen ble lagret, men Hyprland kunne ikke ta den i bruk.",
   "Could not update advanced settings": "Kunne ikke oppdatere de avanserte innstillingene",
   "Wireless display scan failed": "Søk etter trådløse skjermer mislyktes",
   "Could not read the FluxCast scan": "Kunne ikke lese FluxCast-søket",

@@ -851,17 +851,31 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         }
         Ok(false)
     })();
-    let reason = match trial {
+    let mut reason = match trial {
         Ok(true) => return Ok(()),
         Ok(false) => String::new(),
         Err(error) => error,
     };
 
-    {
-        let _lock = store.lock("state.lock")?;
+    // The trial lock still owns the displays. A busy state reader or a broken
+    // state file must never delay restoring the snapshot held by this worker.
+    let mark_reverting = || -> Result<(), String> {
+        let Some(_lock) = FileLock::try_exclusive(&store.directory.join("state.lock"))
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
         let mut state = store.read()?;
-        state.insert("phase".into(), "reverting".into());
-        store.write(&mut state)?;
+        if get(&state, "token").as_str() == Some(token) {
+            state.insert("phase".into(), "reverting".into());
+            store.write(&mut state)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = mark_reverting()
+        && reason.is_empty()
+    {
+        reason = error;
     }
     let mut problems = Vec::new();
     revert(
@@ -874,6 +888,9 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     );
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
+    if get(&state, "token").as_str() != Some(token) {
+        return Ok(());
+    }
     end_trial(&mut state, &plan, &snapshot, &reason, &problems);
     store.write(&mut state)
 }

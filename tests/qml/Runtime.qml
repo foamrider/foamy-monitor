@@ -616,7 +616,13 @@ ShellRoot {
   }
   function errorsG() {
     eq(shell.service.error, "", "a cursor size both tools take is no error")
-    droppedA()
+    shell.sh('touch "$FOAMY_CALLS.hyprcursorfail"', function () {
+      shell.service.setCursorSize(36)
+      until(advancedIdle, "a compositor refusal after saving the cursor size", function () {
+        eq(shell.service.error, "Cursor size saved, but Hyprland could not apply it.", "the panel explains which cursor change succeeded")
+        shell.sh('test "$(cat "$FOAMY_CALLS.cursor-size")" = 36 && rm "$FOAMY_CALLS.hyprcursorfail"', droppedA)
+      })
+    })
   }
 
   // ---- A pick nothing will apply shows the setting in use again ----

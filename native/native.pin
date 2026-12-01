@@ -6,6 +6,6 @@ crate native
 binary foamy-monitor-helper
 toolchain 1.99.1
 kit 0.17.1
-source aaed8b77b9feca5efbf634be869b1cdc51535f5381ea12230267ce94daf4ffac
-0223ebdd41da1acfec17521844c4091efc87eee6a6e34c340e35e086a12b90cb  bin/aarch64/foamy-monitor-helper
-f052ec084e6f223992438e85555a9977879b959357741081ca4fbab8ef39f176  bin/x86_64/foamy-monitor-helper
+source 7163a94dbb9a01eda721ee15a065c29b6123396316f3446143607c6f2c828560
+701b546e2ddcd25d269db667776740fc65cad951aa870052f17809e9ce8bbdc2  bin/aarch64/foamy-monitor-helper
+57c5ba921acd15765fad21c2ecf41536adb01302098639b05e6f8a5828cda49b  bin/x86_64/foamy-monitor-helper

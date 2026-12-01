@@ -86,6 +86,7 @@
   "This plugin's helper isn't available for this CPU.": "This plugin's helper isn't available for this CPU.",
   "Could not read GTK scale": "Could not read GTK scale",
   "Could not set brightness": "Could not set brightness",
+  "Cursor size saved, but Hyprland could not apply it.": "Cursor size saved, but Hyprland could not apply it.",
   "Could not update advanced settings": "Could not update advanced settings",
   "Wireless display scan failed": "Wireless display scan failed",
   "Could not read the FluxCast scan": "Could not read the FluxCast scan",

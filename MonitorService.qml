@@ -538,9 +538,7 @@ Singleton {
       }, serial || 0, requester || null)
       return
     }
-    // gsettings prints the theme in single quotes; bash gets ${theme//\'/},
-    // with the quote escaped, to drop them.
-    advancedProc.command = advancedDeadline.concat(["bash", "-c", 'theme=$(gsettings get org.gnome.desktop.interface cursor-theme); theme=${theme//\\\'/}; gsettings set org.gnome.desktop.interface cursor-size "$1" && hyprctl setcursor "$theme" "$1"', "cursor-size", String(Number(value))])
+    advancedProc.command = ["bash", root.pluginDir + "/cursor-size.sh", String(Number(value))]
     advancedProc.action = "cursor-size"
     advancedProc.payload = {
       value: String(Number(value))
@@ -589,7 +587,10 @@ Singleton {
       return
     advancedProc.pending = false
     if (code) {
-      root.error = (started ? String(advancedError.text).trim() : "") || "Could not update advanced settings"
+      if (advancedProc.action === "cursor-size" && code === 3)
+        root.error = "Cursor size saved, but Hyprland could not apply it."
+      else
+        root.error = (started ? String(advancedError.text).trim() : "") || "Could not update advanced settings"
       root.advancedFailure = root.error
       root.commandRefused(advancedProc.action, advancedProc.payload, advancedProc.serial, advancedProc.requester)
     } else {
