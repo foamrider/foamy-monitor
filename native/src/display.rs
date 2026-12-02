@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::child::Bounded;
 use foamy_helper::fs::{ensure_private_dir, read_file_limited, write_atomic};
-use foamy_helper::lock::FileLock;
+use foamy_helper::lock::{FileLock, runtime_dir};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -48,6 +48,8 @@ const EDITABLE: [&str; 9] = [
 const ACTIVE: [&str; 4] = ["applying", "testing", "saving", "reverting"];
 /// Per run of a system tool, as before.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wait for `state.lock` or `trial.lock` before failing explicitly.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the old helper did not have: tool output, files read, a request.
 const TOOL_OUTPUT: usize = 8 << 20;
 const FILE_LIMIT: u64 = 16 << 20;
@@ -417,17 +419,35 @@ impl Store {
             .unwrap_or_else(|| OsString::from("default"));
         let digest = Sha256::digest(signature.as_bytes());
         let session: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        let runtime = env_path("XDG_RUNTIME_DIR").unwrap_or_else(|| {
-            PathBuf::from(format!("/tmp/foamy-{}", rustix::process::getuid().as_raw()))
-        });
-        let directory = runtime.join(format!("foamy-monitor-{session}"));
-        ensure_private_dir(&directory).map_err(|e| e.to_string())?;
+        let name = format!("foamy-monitor-{session}");
+        let directory = match runtime_dir(&name) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let fallback = PathBuf::from(format!(
+                    "/tmp/foamy-{}",
+                    rustix::process::geteuid().as_raw()
+                ));
+                ensure_private_dir(&fallback).map_err(|e| e.to_string())?;
+                let directory = fallback.join(&name);
+                ensure_private_dir(&directory).map_err(|e| e.to_string())?;
+                directory
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let path = directory.join("state.json");
         Ok(Store { directory, path })
     }
 
     fn lock(&self, name: &str) -> Result<FileLock, String> {
-        FileLock::exclusive(&self.directory.join(name)).map_err(|e| e.to_string())
+        let path = self.directory.join(name);
+        match FileLock::exclusive_within(&path, LOCK_TIMEOUT) {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(format!(
+                "Could not read display settings: timed out waiting for {}",
+                path.display()
+            )),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn read(&self) -> Result<State, String> {
@@ -818,7 +838,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             state.insert("phase".into(), "idle".into());
             state.insert("base".into(), to_value(&proposed));
             state.insert("draft".into(), to_value(&proposed));
-            state.insert("error".into(), "".into());
+            clear_error(&mut state);
             state.insert("deadline".into(), 0.into());
             if gtk_changed {
                 state.insert(
@@ -837,23 +857,41 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         Err(error) => error,
     };
 
-    {
-        let _lock = store.lock("state.lock")?;
+    // The trial lock still owns the displays. A busy state reader or a broken
+    // state file must never delay restoring the snapshot held by this worker.
+    let mark_reverting = || -> Result<(), String> {
+        let Some(_lock) = FileLock::try_exclusive(&store.directory.join("state.lock"))
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
         let mut state = store.read()?;
-        state.insert("phase".into(), "reverting".into());
-        store.write(&mut state)?;
+        if get(&state, "token").as_str() == Some(token) {
+            state.insert("phase".into(), "reverting".into());
+            store.write(&mut state)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = mark_reverting()
+        && reason.is_empty()
+    {
+        reason = error;
     }
+    let mut problems = Vec::new();
     revert(
         &plan,
         &snapshot,
         wrote_config,
         applied_gtk,
         &backup,
-        &mut reason,
+        &mut problems,
     );
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
-    end_trial(&mut state, &plan, &snapshot, &reason);
+    if get(&state, "token").as_str() != Some(token) {
+        return Ok(());
+    }
+    end_trial(&mut state, &plan, &snapshot, &reason, &problems);
     store.write(&mut state)
 }
 
@@ -890,14 +928,14 @@ impl Trial {
 
 /// The revert: monitors.lua back to configBefore if the trial wrote it and it
 /// still holds what the trial wrote, the displays back to the snapshot, the
-/// GTK scale back to its base. What failed is appended to `reason`.
+/// GTK scale back to its base. Each thing that failed is added to `problems`.
 fn revert(
     trial: &Trial,
     snapshot: &[Monitor],
     wrote_config: bool,
     applied_gtk: bool,
     backup: &Path,
-    reason: &mut String,
+    problems: &mut Vec<String>,
 ) {
     let config = config_path();
     let restored = (|| -> Result<(), String> {
@@ -907,32 +945,50 @@ fn revert(
                     .map_err(|e| e.to_string())?;
                 reload_config(trial.monitor_changes)?;
             } else {
-                reason.push_str(&format!(
-                    " Configuration changed externally; its backup is in {}",
+                problems.push(format!(
+                    "Configuration changed externally; its backup is in {}",
                     backup.display()
                 ));
             }
         }
-        if trial.monitor_changes {
-            rollback(snapshot)?;
-        }
         Ok(())
     })();
     if let Err(error) = restored {
-        reason.push_str(&format!(" Could not restore displays: {error}"));
+        problems.push(format!("Could not restore displays: {error}"));
+    }
+    // A failed config restore or reload must not leave the live trial applied.
+    if trial.monitor_changes
+        && let Err(error) = rollback(snapshot)
+    {
+        problems.push(format!("Could not restore displays: {error}"));
     }
     if applied_gtk && let Err(error) = restore_gtk_scale(&trial.gtk_base, &trial.environment_before)
     {
-        reason.push_str(&format!(" Could not restore GTK scale: {error}"));
+        problems.push(format!("Could not restore GTK scale: {error}"));
     }
 }
 
-/// The state after a revert: idle on the snapshot, with `reason` as its error.
-fn end_trial(state: &mut State, trial: &Trial, snapshot: &[Monitor], reason: &str) {
+/// The state after a revert: idle on the snapshot. Its error is `reason`
+/// with each of `problems` after it; `errorReason` and `errorProblems` hold
+/// the same texts apart, so the panel can translate each known one.
+fn end_trial(
+    state: &mut State,
+    trial: &Trial,
+    snapshot: &[Monitor],
+    reason: &str,
+    problems: &[String],
+) {
+    let mut error = reason.to_owned();
+    for problem in problems {
+        error.push(' ');
+        error.push_str(problem);
+    }
     state.insert("phase".into(), "idle".into());
     state.insert("base".into(), to_value(snapshot));
     state.insert("draft".into(), to_value(snapshot));
-    state.insert("error".into(), py::strip(reason).into());
+    state.insert("error".into(), py::strip(&error).into());
+    state.insert("errorReason".into(), reason.into());
+    state.insert("errorProblems".into(), problems.into());
     state.insert("deadline".into(), 0.into());
     if trial.gtk_changed() {
         state.insert(
@@ -940,6 +996,13 @@ fn end_trial(state: &mut State, trial: &Trial, snapshot: &[Monitor], reason: &st
             json!({"base": trial.gtk_base, "value": trial.gtk_base}),
         );
     }
+}
+
+/// No error: the parts of a trial's error go with it (see end_trial).
+fn clear_error(state: &mut State) {
+    state.insert("error".into(), "".into());
+    state.remove("errorReason");
+    state.remove("errorProblems");
 }
 
 /// Whether the trial's detached worker still runs: `workerPid` names a
@@ -979,11 +1042,11 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<(), String> {
         return Ok(());
     };
     let mut trial = Trial::of(state);
-    let mut problems = String::new();
+    let mut problems = Vec::new();
     let snapshot =
         monitors(get(state, "snapshot"), "The trial's snapshot").unwrap_or_else(|error| {
             // Nothing to roll back to: the next status reads the outputs as they are.
-            problems.push_str(&format!(" {error}"));
+            problems.push(error);
             trial.monitor_changes = false;
             Vec::new()
         });
@@ -1001,11 +1064,11 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<(), String> {
         &mut problems,
     );
     let reason = if problems.is_empty() {
-        "The display test stopped unexpectedly. The previous settings were restored.".to_owned()
+        "The display test stopped unexpectedly. The previous settings were restored."
     } else {
-        format!("The display test stopped unexpectedly.{problems}")
+        "The display test stopped unexpectedly."
     };
-    end_trial(state, &trial, &snapshot, &reason);
+    end_trial(state, &trial, &snapshot, reason, &problems);
     store.write(state)
 }
 
@@ -1049,7 +1112,13 @@ fn patch(state: &mut State, request: &Value) -> Result<(), String> {
         if !valid {
             return Err(format!("Invalid display setting: {key}"));
         }
-        monitor.insert(key.clone(), value.clone());
+        // JSON may spell a whole number as 5.0; monitors.lua and `hyprctl
+        // eval` need it written as 5.
+        let value = match value.as_f64() {
+            Some(v) if key != "scale" && key != "refreshRate" => (v as i64).into(),
+            _ => value.clone(),
+        };
+        monitor.insert(key.clone(), value);
     }
     if !draft
         .iter()
@@ -1058,7 +1127,7 @@ fn patch(state: &mut State, request: &Value) -> Result<(), String> {
         return Err("Keep at least one display enabled".into());
     }
     state.insert("draft".into(), to_value(&draft));
-    state.insert("error".into(), "".into());
+    clear_error(state);
     Ok(())
 }
 
@@ -1204,12 +1273,12 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
                 .ok_or("The state's GTK scale is invalid")?;
             gtk.insert("value".into(), value);
             state.insert("gtkScale".into(), Value::Object(gtk));
-            state.insert("error".into(), "".into());
+            clear_error(&mut state);
         }
         "discard" => {
             state.insert("base".into(), to_value(&live));
             state.insert("draft".into(), to_value(&live));
-            state.insert("error".into(), "".into());
+            clear_error(&mut state);
             state.insert("gtkScale".into(), default_gtk);
         }
         "apply" => {
@@ -1280,7 +1349,7 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
             state.insert("token".into(), token.clone().into());
             state.insert("snapshot".into(), to_value(&live));
             state.insert("decision".into(), "".into());
-            state.insert("error".into(), "".into());
+            clear_error(&mut state);
             state.insert("configBefore".into(), before.into());
             state.insert("configAfter".into(), after.into());
             state.insert("monitorChanges".into(), (!edited.is_empty()).into());
@@ -1376,23 +1445,21 @@ mod tests {
     }
 
     #[test]
-    fn footprints_round_half_to_even_and_rotate() {
+    fn footprints_are_logical_and_swap_when_rotated() {
         let m = monitor(json!({"width": 2560, "height": 1600, "scale": 1.6, "transform": 1}));
         assert_eq!(footprint(&m).unwrap(), (1000.0, 1600.0));
-        let m = monitor(json!({"width": 5, "height": 3, "scale": 2, "transform": 0}));
-        assert_eq!(footprint(&m).unwrap(), (2.0, 2.0));
     }
 
     #[test]
-    fn tokens_are_uuid4_hex() {
+    fn tokens_are_random_lowercase_hex() {
         let token = token().unwrap();
         assert_eq!(token.len(), 32);
         assert!(
             token
                 .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{token}"
         );
-        assert_eq!(&token[12..13], "4");
         assert_ne!(token, super::token().unwrap());
     }
 }

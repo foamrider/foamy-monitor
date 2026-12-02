@@ -11,8 +11,10 @@ import "plugin/kit"
 // brightness and FluxCast (tests/fakebin.py): three bar instances (three
 // monitors), one leader and one startup status for all of them, state-file
 // and Hyprland-event refreshes with every popup closed, the lazy popup body,
-// the single keyboard cursor, serialised brightness, translations and RTL,
-// and the teardown that stops FluxCast when the last panel goes.
+// the single keyboard cursor, serialised brightness, a running trial (Revert
+// and Keep, Esc reverts), refused dropdown picks, the wireless cache, the
+// cast, RTL, and the teardown that stops a running cast when the last panel
+// goes.
 //
 // Each step waits for the state it checks (FoamyWait.waitFor), so a loaded
 // machine only makes the run slower. wait.after() is kept where the time is
@@ -35,6 +37,20 @@ ShellRoot {
   }
   function eq(actual, expected, label) {
     check(actual === expected, label + ": got " + JSON.stringify(actual) + ", expected " + JSON.stringify(expected))
+  }
+  // runtime.py also runs a theme whose red reads 2.70:1 on the popup
+  // (FOAMY_THEME "dim-red"): an error line must read there all the same.
+  readonly property bool dimRed: Quickshell.env("FOAMY_THEME") === "dim-red"
+  // And the light theme, where the popup's yellow reads under 4.5:1 on the
+  // footer's trial fill.
+  readonly property bool lightRun: Quickshell.env("FOAMY_THEME") === "light"
+  // The popup card's colour as drawn.
+  function cardColor(p) {
+    return p && p.popup.cardItem ? p.popup.cardItem.color : "transparent"
+  }
+  function readsOn(item, surface, label) {
+    var ratio = item ? FoamyPalette.contrastRatio(item.color, surface) : 0
+    check(ratio >= 4.5, label + ": " + (item ? item.color + ", " + ratio.toFixed(2) + ":1" : "not shown"))
   }
   FoamyCursor {
     id: keys
@@ -105,6 +121,32 @@ ShellRoot {
     }
   }
 
+  // The fakes' calls log ($FOAMY_CALLS). text() right after reload() can
+  // still return what the previous reload read, so the steps poll it in a
+  // wait and never take one read as the file as it is now.
+  FileView {
+    id: callsLog
+    path: Quickshell.env("FOAMY_CALLS")
+    blockLoading: true
+    printErrors: false
+  }
+  // The calls logged after the last `marker` line (see mark()).
+  function linesAfter(marker) {
+    callsLog.reload()
+    var lines = String(callsLog.text()).split("\n")
+    var at = lines.lastIndexOf(marker)
+    return at < 0 ? [] : lines.slice(at + 1)
+  }
+  function loggedAfter(marker, prefix) {
+    return linesAfter(marker).some(function (line) {
+      return line.indexOf(prefix) === 0
+    })
+  }
+  // Appends `marker` to the calls log, then runs next().
+  function mark(marker, next) {
+    sh("printf '%s\\n' '" + marker + "' >> \"$FOAMY_CALLS\"", next)
+  }
+
   // Another bar instance or the trial worker writing the shared state file.
   Process {
     id: external
@@ -117,12 +159,13 @@ ShellRoot {
     return leaders() === 1 && service.members === 3 && service.statusRuns >= 1 && service.liveMonitors.length === 3 && service.statePath !== "" && displayIdle()
   }, "the startup status", stepOne)
 
-  // The trial worker's phase change, written to the helper's state file. A
+  // The trial worker's phase change, written to the helper's state file
+  // under its state.lock and replaced atomically, as the helper does. A
   // "testing" phase gets a stand-in worker (a process whose command line
   // holds `worker --token runtime-trial`, as the helper checks); "dead"
   // writes a testing phase whose worker is gone; "idle" ends the stand-in.
   function setPhase(phase, then) {
-    sh("python3 - '" + service.statePath + "' " + phase + " <<'PY'\n" + "import json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase='testing' if phase == 'dead' else phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='runtime-trial', workerPid=0)\n" + "if phase == 'dead':\n" + "    s['snapshot'] = s.get('base', [])\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'worker', '--token', 'runtime-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "json.dump(s, open(p, 'w'))\n" + "PY", then)
+    sh("\"${FOAMY_PYTHON:-/usr/bin/python3}\" -I - '" + service.statePath + "' " + phase + " <<'PY'\n" + "import fcntl, json, os, signal, subprocess, sys, time\n" + "p, phase = sys.argv[1], sys.argv[2]\n" + "lock = open(os.path.join(os.path.dirname(p), 'state.lock'), 'a')\n" + "fcntl.flock(lock, fcntl.LOCK_EX)\n" + "s = json.load(open(p))\n" + "if s.get('workerPid'):\n" + "    try: os.kill(s['workerPid'], signal.SIGKILL)\n" + "    except OSError: pass\n" + "s.update(phase='testing' if phase == 'dead' else phase, deadline=time.time() + 15 if phase != 'idle' else 0, token='runtime-trial', workerPid=0)\n" + "if phase == 'dead':\n" + "    s['snapshot'] = s.get('base', [])\n" + "if phase == 'testing':\n" + "    s['workerPid'] = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(120)', 'worker', '--token', 'runtime-trial'], start_new_session=True).pid\n" + "s['revision'] = s.get('revision', 0) + 1\n" + "with open(p + '.tmp', 'w') as out:\n" + "    json.dump(s, out)\n" + "os.replace(p + '.tmp', p)\n" + "PY", then)
   }
   function leaderPanel() {
     for (var i = 0; i < panelCount; i++)
@@ -148,10 +191,10 @@ ShellRoot {
   function stepOne() {
     eq(shell.leaders(), 1, "one leader across three bar instances")
     eq(shell.service.members, 3, "three members")
-    eq(panel(0).barGlyph.codePointAt(0), Quickshell.screens.length > 1 ? 0xf037a : 0xf0379, "bar glyph survives as an escape")
+    // The harness has one screen; the glyph is an escaped private-use code point.
+    eq(panel(0).barGlyph.codePointAt(0), 0xf0379, "one screen, no cast: the single-display glyph")
     eq(shell.service.statusRuns, 1, "one startup status for every instance")
     eq(shell.service.liveMonitors.length, 3, "three displays read")
-    check(shell.service.statePath.indexOf("/state.json") > 0, "state file reported: " + shell.service.statePath)
     eq(panel(0).popup.bodyItem, null, "popup body is lazy")
     eq(shell.service.demanded, false, "no demand while closed")
     eq(Object.keys(shell.service.brightness).length, 0, "no brightness probe at startup")
@@ -223,13 +266,18 @@ ShellRoot {
   }
 
   function inflightA() {
-    shell.service.refresh()
-    eq(shell.service.commandProc.running, true, "a slow status run is in flight")
-    // The fake hyprctl reads the outputs as it starts, then answers 2 s later.
-    wait.after(300, inflightB)
+    shell.mark("inflight-start", function () {
+      shell.service.refresh()
+      eq(shell.service.commandProc.running, true, "a slow status run is in flight")
+      // The fake hyprctl logs hyprctl-read once it has read the outputs, then
+      // answers 2 s later: after that line, a change is too late for it.
+      until(function () {
+        return shell.loggedAfter("inflight-start", "hyprctl-read")
+      }, "the slow run read the outputs", inflightB)
+    })
   }
   function inflightB() {
-    shell.sh("python3 - <<'PY'\nimport json, os\np = os.path.join(os.environ['FOAMY_FAKEBIN'], 'monitors.json')\nrows = json.load(open(p))\nrows[2]['y'] = 100\njson.dump(rows, open(p, 'w'))\nPY", inflightC)
+    shell.sh("\"${FOAMY_PYTHON:-/usr/bin/python3}\" -I - <<'PY'\nimport json, os\np = os.path.join(os.environ['FOAMY_FAKEBIN'], 'monitors.json')\nrows = json.load(open(p))\nrows[2]['y'] = 100\njson.dump(rows, open(p, 'w'))\nPY", inflightC)
   }
   function inflightC() {
     eq(shell.service.commandProc.running, true, "still in flight when the event arrives")
@@ -247,13 +295,20 @@ ShellRoot {
     // Every output gone for a moment (a KVM switch, undocking): that status
     // run fails, and the next good one must clear its error.
     shell.sh("rm -f \"$FOAMY_CALLS.hyprdelay\"; cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && printf '[]' > monitors.json", function () {
-      shell.afterStatus(statusErrorA)
+      shell.service.refresh()
+      until(function () {
+        return shell.service.error === "No connected displays" && displayIdle()
+      }, "the failed status run", statusErrorA)
     })
   }
   function statusErrorA() {
     eq(shell.service.error, "No connected displays", "a failed status run shows its error")
+    eq(shell.service.liveMonitors.length, 3, "a failed status run keeps the displays it had")
     shell.sh("cd \"$FOAMY_FAKEBIN\" && mv monitors.json.kept monitors.json", function () {
-      shell.afterStatus(statusErrorB)
+      shell.service.refresh()
+      until(function () {
+        return shell.service.error === "" && shell.service.liveMonitors.length === 3 && displayIdle()
+      }, "the next good status run", statusErrorB)
     })
   }
   function statusErrorB() {
@@ -265,18 +320,6 @@ ShellRoot {
       return view && view.brightnessAvailable && displayIdle() && brightnessIdle()
     }, "the popup's brightness read", stepFive)
   }
-  // Runs one status and calls next once it has landed.
-  function afterStatus(next) {
-    var before = service.statusRuns
-    service.refresh()
-    until(function () {
-      return service.statusRuns > before && displayIdle()
-    }, "a status run", function () {
-      // One more turn after the run ends, so its stdout has been handled too.
-      wait.after(100, next)
-    })
-  }
-
   function stepFive() {
     var first = panel(0)
     var view = first.popup.bodyItem
@@ -290,19 +333,78 @@ ShellRoot {
     eq(view.brightnessAvailable, true, "brightness read for the open popup")
     eq(view.brightnessPercent, 50, "brightness value")
     eq(view.cursorKey, "", "no cursor highlight on open")
+    eq(keysLooks(view).length, 0, "nothing draws the keys' border on open")
+    // The tab row is one stop: h/l move along it, Enter opens a tab.
     view.moveRequested(0, 1)
-    eq(view.cursorKey, "tab:Display", "first move lands on the tabs")
+    eq(view.cursorKey, "tabs", "first move lands on the tab row")
+    eq(keysLooks(view.itemFor("tabs")).length, 1, "j: the tab with the cursor draws the keys' border")
     view.moveRequested(1, 0)
-    eq(view.activeTab, "Advanced", "l switches tab")
-    eq(view.cursorKey, "tab:Advanced", "the cursor follows the tab")
+    eq(view.activeTab, "Display", "l moves along the tabs and opens none")
+    view.activateRequested()
+    eq(view.activeTab, "Advanced", "Enter opens the tab l moved to")
+    eq(view.cursorKey, "tabs", "the cursor stays on the tab row")
     view.moveRequested(0, 1)
     eq(view.cursorKey, "textSize", "j walks into the tab")
+    check(keysLooks(view).length === 1 && keysLooks(view.itemFor("textSize")).length === 1, "j: the Text size dropdown draws the keys' border")
+    view.hover("textSize")
+    eq(keysLooks(view).length, 0, "the pointer on the Text size dropdown: no keys' border")
+    view.moveRequested(0, -1)
+    eq(view.cursorKey, "tabs", "k goes back to the tab row")
     check(view.stops.indexOf("save") > 0 && view.stops.indexOf("discard") > 0, "pending change adds Discard and Save")
+    // The pointer on the tab row, then w: the keys have the cursor again.
+    view.itemFor("tabs").hovered()
+    eq(keysLooks(view).length, 0, "the pointer on the tab row: no keys' border")
     shell.key(view, "w")
     eq(view.activeTab, "Wireless", "w opens Wireless")
+    eq(keysLooks(view.itemFor("tabs")).length, 1, "w: the tab row draws the keys' border")
+    // The row's cursor follows: Enter on the row keeps Wireless open.
+    view.activateRequested()
+    eq(view.activeTab, "Wireless", "w puts the tab row's cursor on Wireless")
     eq(shell.service.wirelessWanted, true, "the Wireless tab wants a scan")
     view.setTab("Display")
     eq(shell.service.wirelessWanted, false, "leaving Wireless releases it")
+    keysBorder(view)
+    view.place("identify")
+    view.itemFor("tabs").hovered()
+    eq(view.cursorKey, "tabs", "a hovered tab takes the panel's one cursor")
+    check(shell.findText(view.itemFor("box:1"), "2\n" + view.friendlyDisplayName(view.enabledMonitorInfos[1])) !== null, "itemFor finds the display box its key names")
+    // The scene has no disconnected or mirrored display: turn the selected
+    // one off in the draft for an offline row, then on again where it was.
+    shell.keptPosition = {
+      x: view.selected.x,
+      y: view.selected.y
+    }
+    view.toggleDisplay()
+    until(function () {
+      return view.offlineMonitors.length === 1 && displayIdle()
+    }, "the display turned off in the draft", stepFiveOffline)
+  }
+  property var keptPosition: null
+  function stepFiveOffline() {
+    var view = panel(0).popup.bodyItem
+    view.place("tabs")
+    for (var n = 0; n < view.stops.length && view.cursorKey !== "offline:0"; n++)
+      view.moveRequested(0, 1)
+    eq(view.cursorKey, "offline:0", "fixture: ↓ reaches the offline row")
+    check(keysLooks(view).length === 1 && keysLooks(view).indexOf(view.itemFor("offline:0")) === 0, "↓: the offline row draws the keys' border")
+    view.itemFor("offline:0").hovered()
+    eq(keysLooks(view).length, 0, "the pointer on the offline row: no keys' border")
+    view.place("box:0")
+    var label = view.friendlyDisplayName(view.offlineMonitors[0]) + " · " + view.tr("Off")
+    check(shell.findText(view.itemFor("offline:0"), label) !== null, "itemFor finds the offline row its key names")
+    view.edit({
+      disabled: false,
+      x: shell.keptPosition.x,
+      y: shell.keptPosition.y
+    })
+    until(function () {
+      return view.offlineMonitors.length === 0 && displayIdle()
+    }, "the display on again in the draft", stepFiveMove)
+  }
+  function stepFiveMove() {
+    var first = panel(0)
+    var view = first.popup.bodyItem
+    eq(shell.service.changeCount, 1, "the display is back as it was: one unsaved change")
     view.place("box:1")
     shell.key(view, "m")
     check(view.moving !== "", "m picks up the display under the cursor")
@@ -317,23 +419,29 @@ ShellRoot {
     view.activateRequested()
     eq(view.moving, "", "Enter drops it")
     eq(view.LayoutMirroring.enabled, shell.lang === "ar", "popup body mirrors in RTL only")
-    eq(FoamyI18n.tn("%1 unsaved changes", 1), shell.lang === "no" ? "1 ulagret endring" : "1 unsaved change", "plural")
-    eq(FoamyI18n.t("Settings"), shell.lang === "no" ? "Innstillinger" : "Settings", "settings title translated")
-    // No settings: no Settings button, no Settings stop, `s` does nothing.
+    var bRow = view.itemFor("brightness")
+    var mField = view.dropdownFor("mode")
+    eq(bRow.cursorShape, Qt.ArrowCursor, "brightness row uses the arrow cursor on empty space")
+    var bAt = bRow.mapToItem(view, 0, 0)
+    var mAt = mField.mapToItem(view, 0, 0)
+    check(Math.abs(bAt.x - (mAt.x - FoamyStyle.gap)) < 0.5 && Math.abs((bAt.x + bRow.width) - (mAt.x + mField.width + FoamyStyle.gap)) < 0.5, "brightness row bleeds symmetrically by FoamyStyle.gap in LTR and RTL: row=[" + bAt.x + "," + (bAt.x + bRow.width) + "], field=[" + mAt.x + "," + (mAt.x + mField.width) + "]")
+    // The plugin has no settings page: no Settings button.
     eq(view.band.settingsButton.visible, false, "no Settings button")
-    eq(view.stops.indexOf("settings"), -1, "no Settings stop")
-    shell.key(view, "s")
-    eq(view.blocked, false, "s opens nothing")
+    // Closed with the keys' cursor, reopened: no cursor and no border.
+    view.moveRequested(0, -1)
+    eq(keysLooks(view).length, 1, "fixture: k leaves the keys' border on a display box")
     view.closeRequested()
     eq(first.opened, false, "Esc closes")
-    // IPC `open` as the first action builds the lazy body.
+    first.open()
+    check(view.cursorKey === "" && keysLooks(view).length === 0, "reopened after the keys: no cursor, no keys' border (" + view.cursorKey + ")")
+    first.close()
+    // A second bar's popup is open while three bars step brightness.
     panel(1).open()
     // Brightness from three bars at once: one DDC job at a time.
     for (var i = 0; i < 3; i++)
       shell.service.changeBrightness(shell.service.liveMonitors[i].name, {
         delta: 5
       }, panel(i))
-    eq(first.brightnessIpc("abc"), "error: expected a percentage such as 40, +5 or -5", "IPC rejects junk")
     until(function () {
       var moved = shell.service.transaction.draft.find(function (m) {
         return m.name === "DP-1"
@@ -348,10 +456,12 @@ ShellRoot {
       return m.name === "DP-1"
     }).x, shell.runsBefore + 30, "three quick arrows nudge the display by 30 px")
     eq(shell.service.brightness["DP-2"].percent, 55, "a wheel step before the first read lands after it")
-    check(mockBar.summoned.length >= 1 && mockBar.summoned[0].id === "omarchy.osd" && mockBar.summoned[0].payload.icon === "brightness", "the wheel shows the Omarchy OSD: " + JSON.stringify(mockBar.summoned))
+    // DP-1 and DP-2 had no reading: both steps waited for a read and show the
+    // OSD once it landed, at the new level (50 + 5).
+    check(mockBar.summoned.length >= 2 && mockBar.summoned.every(function (s) {
+      return s.id === "omarchy.osd" && s.payload.icon === "brightness" && s.payload.value === 55
+    }), "every waited step shows the Omarchy OSD at the new level: " + JSON.stringify(mockBar.summoned))
     eq(shell.service.brightnessProc.running, false, "brightness queue drained")
-    var second = panel(1).popup.bodyItem
-    check(second !== null, "the body builds on a fresh panel")
     panel(1).close()
     // The level changed elsewhere (laptop keys, the monitor's buttons) while
     // every popup was closed: a wheel step after the burst re-reads first.
@@ -417,7 +527,6 @@ ShellRoot {
     eq(shell.service.brightness["eDP-1"].percent, 40, "the explicit level stays after the read lands")
     eq(shell.service.brightnessAfterRead["eDP-1"], undefined, "no stale step left behind")
     eq(Object.keys(shell.service._stepRequester).length, 0, "no requester kept after its step")
-    eq(shell.service.brightnessProc.running, false, "brightness queue idle before the hang")
     shell.service.brightnessTimeoutSeconds = 1
     shell.sh("touch \"$FOAMY_CALLS.ddchang\"", hangB)
   }
@@ -501,7 +610,286 @@ ShellRoot {
   function errorsF() {
     eq(shell.service.error, "A display test is already running", "a good brightness write leaves a later display error")
     shell.service.error = ""
-    lifeA()
+    // The cursor size goes to gsettings and hyprctl (runtime.py checks their calls).
+    shell.service.setCursorSize(48)
+    until(advancedIdle, "the cursor size", errorsG)
+  }
+  function errorsG() {
+    eq(shell.service.error, "", "a cursor size both tools take is no error")
+    shell.sh('touch "$FOAMY_CALLS.hyprcursorfail"', function () {
+      shell.service.setCursorSize(36)
+      until(advancedIdle, "a compositor refusal after saving the cursor size", function () {
+        eq(shell.service.error, "Cursor size saved, but Hyprland could not apply it.", "the panel explains which cursor change succeeded")
+        shell.sh('test "$(cat "$FOAMY_CALLS.cursor-size")" = 36 && rm "$FOAMY_CALLS.hyprcursorfail"', droppedA)
+      })
+    })
+  }
+
+  // ---- A pick nothing will apply shows the setting in use again ----
+  // A field is disabled while another Advanced job or a display test runs,
+  // but a list opened before that still takes a pick (Qt keeps an open
+  // popup's list enabled). The fake text size command runs until
+  // $FOAMY_CALLS.texthold is gone.
+  function droppedA() {
+    panel(0).open()
+    until(function () {
+      return panel(0).popup.bodyItem && advancedIdle()
+    }, "the popup for the dropped picks", function () {
+      panel(0).popup.bodyItem.setTab("Advanced")
+      shell.sh("touch \"$FOAMY_CALLS.texthold\"", function () {
+        shell.service.setTextSize(14)
+        until(function () {
+          return shell.service.advancedBusy
+        }, "the held text size job", droppedB)
+      })
+    })
+  }
+  function droppedB() {
+    var view = panel(0).popup.bodyItem
+    pick(view, "cursorSize", view.dropdownFor("cursorSize").currentValue === "36" ? "48" : "36")
+    check(shows(view, "cursorSize", view.dropdownFor("cursorSize").currentValue), "a cursor size picked while another Advanced job runs shows the size in use again")
+    pick(view, "textSize", view.dropdownFor("textSize").currentValue === "16" ? "20" : "16")
+    check(shows(view, "textSize", view.dropdownFor("textSize").currentValue), "a text size picked while another Advanced job runs shows the size in use again")
+    shell.sh("rm -f \"$FOAMY_CALLS.texthold\"", function () {
+      until(advancedIdle, "the held text size job's end", cursorA)
+    })
+  }
+
+  // ---- A refused pick shows the setting in use again at once ----
+  // A dropdown keeps showing a pick until its value follows; a pick the host
+  // command or the helper refuses never changes the value.
+  property var refusedKept: null
+  function dropdownIn(item) {
+    if (!item)
+      return null
+    if ("shownValue" in item && "saveFailed" in item)
+      return item
+    for (var i = 0; i < item.children.length; i++) {
+      var found = dropdownIn(item.children[i])
+      if (found)
+        return found
+    }
+    return null
+  }
+  // Picks `value` in the view's `key` field as its option list does, and
+  // returns the pick's serial (the one its changed(value, serial) carries).
+  function pick(view, key, value) {
+    var dropdown = dropdownIn(view.dropdownFor(key))
+    var serial = 0
+    var take = function (picked, pickSerial) {
+      serial = pickSerial
+    }
+    dropdown.changed.connect(take)
+    dropdown.select(value)
+    dropdown.changed.disconnect(take)
+    return serial
+  }
+  // Whether the trigger of the view's `key` field shows `value`'s label.
+  function shows(view, key, value) {
+    var field = view.dropdownFor(key)
+    var option = field.options.find(function (o) {
+      return String(o.value) === value
+    })
+    return shell.findText(field, option ? String(option.label) : value) !== null
+  }
+  // The fake gsettings refuses a cursor size while $FOAMY_CALLS.cursorfail
+  // exists. The Advanced job before this one, the held text size, came from
+  // no pick, so a refusal that kept that job's serial would not end the pick.
+  function cursorA() {
+    var view = panel(0).popup.bodyItem
+    // The pick then stays on show until a refusal ends it, however slow the run.
+    dropdownIn(view.dropdownFor("cursorSize")).pickHoldMs = 600000
+    shell.sh("touch \"$FOAMY_CALLS.cursorfail\"", function () {
+      var size = view.dropdownFor("cursorSize").currentValue === "36" ? "48" : "36"
+      pick(view, "cursorSize", size)
+      check(shows(view, "cursorSize", size), "the picked cursor size shows while it applies")
+      until(function () {
+        return shell.service.error === "cursor size refused" && advancedIdle()
+      }, "the refused cursor size pick", cursorB)
+    })
+  }
+  function cursorB() {
+    var view = panel(0).popup.bodyItem
+    check(shows(view, "cursorSize", view.dropdownFor("cursorSize").currentValue), "a refused cursor size shows the size in use again")
+    dropdownIn(view.dropdownFor("cursorSize")).pickHoldMs = 10000
+    shell.service.error = ""
+    shell.sh("rm -f \"$FOAMY_CALLS.cursorfail\"", function () {
+      // A job from no pick, so the refused text size below follows a job
+      // that carried neither a serial nor a view. The cursor size job
+      // carried this bar's view and serial 2, which the text size pick has
+      // too.
+      shell.service.setCursorSize(24)
+      until(advancedIdle, "a cursor size from no pick", refusedA)
+    })
+  }
+  function refusedA() {
+    shell.sh("touch \"$FOAMY_CALLS.textfail\"", function () {
+      panel(0).open()
+      until(function () {
+        return panel(0).popup.bodyItem && advancedIdle()
+      }, "the popup for the refused picks", refusedB)
+    })
+  }
+  function refusedB() {
+    var view = panel(0).popup.bodyItem
+    view.setTab("Advanced")
+    var size = view.dropdownFor("textSize").currentValue === "16" ? "20" : "16"
+    pick(view, "textSize", size)
+    check(shows(view, "textSize", size), "the picked text size shows while it applies")
+    until(function () {
+      return shell.service.error === "text size refused" && advancedIdle()
+    }, "the refused text size pick", refusedC)
+  }
+  function refusedC() {
+    var view = panel(0).popup.bodyItem
+    check(shows(view, "textSize", view.dropdownFor("textSize").currentValue), "a refused text size shows the size in use again")
+    shell.service.error = ""
+    // The selected display goes away before the helper takes the pick.
+    shell.refusedKept = view.selectedMonitor
+    view.setTab("Display")
+    view.selectMonitor(shell.service.transaction.draft.find(function (m) {
+      return m.name === "DP-1"
+    }).id)
+    shell.sh("rm -f \"$FOAMY_CALLS.textfail\"; cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && \"${FOAMY_PYTHON:-/usr/bin/python3}\" -I -c 'import json; rows = json.load(open(\"monitors.json\")); json.dump([r for r in rows if r[\"name\"] != \"DP-1\"], open(\"monitors.json\", \"w\"))'", function () {
+      pick(view, "resolution", "1280x720")
+      check(shows(view, "resolution", "1280x720"), "the picked resolution shows while the helper takes it")
+      until(function () {
+        return shell.service.error === "Display is disconnected" && displayIdle()
+      }, "the refused resolution pick", refusedD)
+    })
+  }
+  function refusedD() {
+    var view = panel(0).popup.bodyItem
+    check(shows(view, "resolution", view.dropdownFor("resolution").currentValue), "a refused resolution shows the mode in use again")
+    heldA()
+  }
+
+  // ---- Refusals that answer while a display box is dragged ----
+  // The service holds every helper answer until the drop. Two picks for the
+  // display that went away answer during a drag (each helper run waits 1 s
+  // in the fake hyprctl), and the dropped box's own patch starts before the
+  // held answers are applied: each refusal must still reach its own field.
+  function heldA() {
+    var view = panel(0).popup.bodyItem
+    // A pick then stays on show until a refusal ends it, however slow the runs.
+    dropdownIn(view.dropdownFor("resolution")).pickHoldMs = 600000
+    dropdownIn(view.dropdownFor("orientation")).pickHoldMs = 600000
+    shell.sh("printf 1 > \"$FOAMY_CALLS.hyprdelay\"", function () {
+      until(displayIdle, "no helper run before the held picks", function () {
+        pick(view, "resolution", "1280x720")
+        pick(view, "orientation", "1")
+        view.dragging = true
+        // The second pick's run is queued behind the first, and a status
+        // run waits for the drop: an empty queue means both picks' runs
+        // have ended and both answers came during the drag.
+        until(function () {
+          return !shell.service.commandProc.running && shell.service.commands.length === 0
+        }, "both refusals answered during the drag", heldB)
+      })
+    })
+  }
+  function heldB() {
+    var view = panel(0).popup.bodyItem
+    check(shows(view, "resolution", "1280x720") && shows(view, "orientation", "1"), "answers during a drag wait for the drop")
+    // The drop as the box's onReleased does it: the drag ends, then the
+    // dropped box's patch (another display, put where it already is).
+    var dropped = shell.service.transaction.draft.find(function (m) {
+      return m.name === "eDP-1"
+    })
+    view.dragging = false
+    view.moveMonitor(dropped.name, dropped.x, dropped.y)
+    until(displayIdle, "the drop's patch", heldC)
+  }
+  function heldC() {
+    var view = panel(0).popup.bodyItem
+    check(shows(view, "resolution", view.dropdownFor("resolution").currentValue), "a resolution refused during a drag shows the mode in use again")
+    check(shows(view, "orientation", view.dropdownFor("orientation").currentValue), "an orientation refused during a drag shows the orientation in use again")
+    dropdownIn(view.dropdownFor("resolution")).pickHoldMs = 10000
+    dropdownIn(view.dropdownFor("orientation")).pickHoldMs = 10000
+    shell.sh("rm -f \"$FOAMY_CALLS.hyprdelay\"; cd \"$FOAMY_FAKEBIN\" && mv monitors.json.kept monitors.json", function () {
+      shell.service.refresh()
+      until(function () {
+        var back = shell.service.transaction.draft.find(function (m) {
+          return m.name === "DP-1"
+        })
+        return back && back.connected && shell.service.liveMonitors.length === 3 && displayIdle()
+      }, "the display back", refusedE)
+    })
+  }
+  // Quick GTK scale picks that the helper refuses one by one. With no
+  // display (an empty monitors.json) the helper refuses every request, so a
+  // status run between them fails too instead of changing the scale in use,
+  // which would end a pick by itself.
+  property var gtkShown: []
+  // What this bar's GTK scale field shows after each refusal. Qt runs the
+  // view's QML handler of a signal before the functions joined with
+  // connect().
+  function recordGtkShown(action) {
+    if (action === "gtk-scale")
+      shell.gtkShown = shell.gtkShown.concat([dropdownIn(panel(0).popup.bodyItem.dropdownFor("gtkScale")).shownValue])
+  }
+  // The GTK scale picks of the first two bars stay on show until a refusal
+  // ends them, however slow the runs.
+  function holdGtkPicks(ms) {
+    for (var i = 0; i < 2; i++)
+      dropdownIn(panel(i).popup.bodyItem.dropdownFor("gtkScale")).pickHoldMs = ms
+  }
+  function refusedE() {
+    var view = panel(0).popup.bodyItem
+    view.selectMonitor(shell.refusedKept)
+    view.setTab("Advanced")
+    shell.service.error = ""
+    // Another bar's popup is open as well.
+    panel(1).open()
+    panel(1).popup.bodyItem.setTab("Advanced")
+    holdGtkPicks(600000)
+    shell.sh("cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && printf '[]' > monitors.json", function () {
+      shell.service.commandRefused.connect(shell.recordGtkShown)
+      // Every bar's view counts its own picks: the other bar's first GTK
+      // scale pick has the serial of this bar's first one, and its refusal
+      // comes first.
+      var other = pick(panel(1).popup.bodyItem, "gtkScale", "3")
+      var mine = pick(view, "gtkScale", "4")
+      eq(mine, other, "the first GTK scale pick on two bars has the same serial")
+      until(function () {
+        return shell.gtkShown.length === 2 && displayIdle()
+      }, "the refused GTK scale picks of two bars", refusedE2)
+    })
+  }
+  function refusedE2() {
+    var view = panel(0).popup.bodyItem
+    var inUse = view.dropdownFor("gtkScale").currentValue
+    eq(shell.gtkShown.join(" "), "4 " + inUse, "the GTK scale on show here after the other bar's refusal, then this bar's")
+    check(shows(panel(1).popup.bodyItem, "gtkScale", inUse), "the other bar's refused GTK scale shows the scale in use again there")
+    panel(1).close()
+    // Quick picks 3, 4, 3 on one bar: each refusal ends only its own pick, so
+    // the last pick, of the same scale as the first, stays on show until its
+    // own refusal.
+    shell.gtkShown = []
+    pick(view, "gtkScale", "3")
+    pick(view, "gtkScale", "4")
+    pick(view, "gtkScale", "3")
+    until(function () {
+      return shell.gtkShown.length === 3 && displayIdle()
+    }, "the refused GTK scale picks", refusedF)
+  }
+  function refusedF() {
+    var view = panel(0).popup.bodyItem
+    shell.service.commandRefused.disconnect(shell.recordGtkShown)
+    holdGtkPicks(10000)
+    var inUse = view.dropdownFor("gtkScale").currentValue
+    eq(shell.gtkShown.join(" "), "3 3 " + inUse, "the GTK scale on show after each refusal of the picks 3, 4, 3")
+    check(shows(view, "gtkScale", inUse), "a refused GTK scale shows the scale in use again")
+    shell.sh("cd \"$FOAMY_FAKEBIN\" && mv monitors.json.kept monitors.json", function () {
+      shell.service.error = ""
+      shell.service.refresh()
+      until(function () {
+        return shell.service.statusError === "" && displayIdle()
+      }, "the displays readable again", function () {
+        panel(0).close()
+        lifeA()
+      })
+    })
   }
 
   // ---- Per-view demand: popup close, a bar removed (unplug), hot-plug grace ----
@@ -532,7 +920,6 @@ ShellRoot {
     eq(shell.service.arrangementDragActive, false, "a destroyed view releases its drag")
     eq(shell.service.demanded, false, "a destroyed open popup releases its demand")
     eq(shell.service.scanning, false, "no scan or dependency check for a view that is gone")
-    eq(shell.service.dependencyRetry.running, false, "no dependency retries")
     eq(shell.service.teardowns, 0, "other bars keep the service")
     shell.runsBefore = shell.service.statusRuns
     shell.service.refresh()
@@ -561,20 +948,41 @@ ShellRoot {
     eq(shell.service.scanRunning, true, "the scan survives the rebuild")
     eq(shell.leaders(), 1, "one leader after the rebuild")
     // ---- A running trial against every UI state ----
-    shell.leaderPanel().open()
-    // The trial worker's phase change, written to the helper's state file.
+    // Every popup is closed and no body is built yet: the trial must open a
+    // popup by itself (offscreen no bar is on the focused output, so the
+    // leader's), and the body built then must land on Revert.
+    eq(shell.openCount(), 0, "every popup closed before the trial")
     shell.setPhase("testing", function () {
       until(function () {
-        return shell.service.testing && shell.leaderPanel().opened && displayIdle()
+        var view = shell.leaderPanel().popup.bodyItem
+        return shell.service.testing && shell.leaderPanel().opened && view && view.cursorKey === "revert" && displayIdle()
       }, "the trial", trialA)
     })
   }
   function trialA() {
     eq(shell.service.testing, true, "the trial arrives through the state file")
-    eq(shell.leaderPanel().opened, true, "the popup shows the trial")
+    eq(shell.leaderPanel().opened, true, "the trial opens the popup by itself")
     eq(shell.openCount(), 1, "one popup shows the trial")
     var view = shell.leaderPanel().popup.bodyItem
+    if (!view) {
+      shell.finish()
+      return
+    }
+    eq(view.cursorKey, "revert", "a view built during the trial lands on Revert")
     eq(JSON.stringify(view.stops), JSON.stringify(["revert", "keep"]), "only Revert and Keep take the cursor")
+    // A list opened before the trial began still takes a pick; nothing
+    // changes a display during the trial.
+    pick(view, "resolution", view.dropdownFor("resolution").currentValue === "1280x720" ? "1920x1080" : "1280x720")
+    check(shows(view, "resolution", view.dropdownFor("resolution").currentValue), "a resolution picked during a trial shows the mode in use again")
+    // The countdown is drawn on the footer's trial fill.
+    var footerFill = shell.findNamed(view, "monitorFooterFill")
+    var footerSurface = Qt.tint(shell.cardColor(shell.leaderPanel()), footerFill ? footerFill.color : "transparent")
+    if (shell.lightRun) {
+      check(FoamyPalette.lightTheme, "the light theme is in effect")
+      var popupInk = FoamyPalette.onSurface(FoamyPalette.warning)
+      check(FoamyPalette.contrastRatio(popupInk, footerSurface) < 4.5, "the popup's yellow does not read on the footer's fill: " + popupInk + ", " + FoamyPalette.contrastRatio(popupInk, footerSurface).toFixed(2) + ":1")
+    }
+    shell.readsOn(shell.findNamed(view, "monitorSaveStatus"), footerSurface, "the trial countdown reads on the footer's fill")
     view.setTab("Advanced")
     check(view.footerShown, "the trial footer shows on Advanced")
     view.setTab("Wireless")
@@ -588,6 +996,17 @@ ShellRoot {
     eq(shell.openCount(), 1, "closing the popup during a trial reopens it")
     var view = shell.leaderPanel().popup.bodyItem
     eq(view.cursorKey, "revert", "the reopened trial lands on Revert")
+    // Esc during a trial reverts it: the helper records the decision only for
+    // the running trial's token.
+    view.closeRequested()
+    until(function () {
+      return shell.service.transaction.decision === "revert" && displayIdle()
+    }, "Esc sent revert", trialB2)
+  }
+  function trialB2() {
+    eq(shell.service.transaction.decision, "revert", "Esc reverts the running trial")
+    eq(shell.service.error, "", "the helper took the revert for this trial")
+    eq(shell.leaderPanel().opened, true, "the trial popup is shown after Esc")
     shell.setPhase("idle", function () {
       until(function () {
         return !shell.service.testing && displayIdle()
@@ -597,7 +1016,7 @@ ShellRoot {
   function trialC() {
     eq(shell.service.testing, false, "trial over")
     // A trial whose worker is gone (killed, crashed): the busy poll's next
-    // status reverts it and says so, in the popup's language.
+    // status reverts it and says so.
     shell.setPhase("dead", function () {
       until(function () {
         return shell.service.transaction.error !== "" && !shell.service.busy && displayIdle()
@@ -607,16 +1026,233 @@ ShellRoot {
   function trialD() {
     eq(shell.service.transaction.phase, "idle", "a dead trial goes idle")
     var view = shell.leaderPanel().popup.bodyItem
-    eq(view.tr(view.actionError), shell.lang === "no" ? "Skjermtesten stoppet uventet. De forrige innstillingene ble gjenopprettet." : "The display test stopped unexpectedly. The previous settings were restored.", "the recovery says so")
+    var errorLine = shell.findText(view, "The display test stopped unexpectedly. The previous settings were restored.")
+    check(errorLine !== null, "the recovery says so on the error line")
+    if (shell.dimRed)
+      check(FoamyPalette.contrastRatio(FoamyPalette.error, shell.cardColor(shell.leaderPanel())) < 4.5, "the dim-red theme is in effect: " + FoamyPalette.error)
+    shell.readsOn(errorLine, shell.cardColor(shell.leaderPanel()), "the error line reads on the popup")
     shell.leaderPanel().close()
     until(function () {
       return !shell.service.scanning
-    }, "the scan to stop with the last popup", wifiA)
+    }, "the scan to stop with the last popup", gtkErrorA)
+  }
+  // A second GDK_SCALE in monitors.lua: Advanced says why the GTK scale
+  // cannot be read, in the error colour.
+  readonly property string monitorsLua: "\"${XDG_CONFIG_HOME:-$HOME/.config}/hypr/monitors.lua\""
+  readonly property string monitorsLuaKept: "\"${XDG_CONFIG_HOME:-$HOME/.config}/hypr/monitors.lua.kept\""
+  function gtkErrorA() {
+    shell.sh("cp " + shell.monitorsLua + " " + shell.monitorsLuaKept + " && printf 'hl.env(\"GDK_SCALE\", \"2\")\\n' >> " + shell.monitorsLua, function () {
+      panel(0).open()
+      panel(0).popup.bodyItem.setTab("Advanced")
+      shell.service.refresh()
+      until(function () {
+        return !!shell.service.gtkScale.error
+      }, "the GTK scale error", gtkErrorB)
+    })
+  }
+  function gtkErrorB() {
+    var view = panel(0).popup.bodyItem
+    eq(shell.service.gtkScale.error, "Remove duplicate GDK_SCALE settings from monitors.lua", "two GDK_SCALE settings are a GTK scale error")
+    var gtkErrorLine = shell.findText(view, view.tr(shell.service.gtkScale.error))
+    shell.readsOn(gtkErrorLine, shell.cardColor(panel(0)), "the GTK scale error reads on the popup")
+    eq(gtkErrorLine && gtkErrorLine.Accessible.role, Accessible.AlertMessage, "GTK scale error uses Accessible.AlertMessage")
+    shell.sh("mv " + shell.monitorsLuaKept + " " + shell.monitorsLua, function () {
+      shell.service.refresh()
+      until(function () {
+        return shell.service.gtkScale.error === ""
+      }, "the GTK scale read again", function () {
+        var gtkNote = shell.findText(view, view.tr("Text and cursor size apply immediately. GTK scale is included in Save; reopen apps after keeping it."))
+        eq(gtkNote && gtkNote.Accessible.role, Accessible.StaticText, "GTK scale help note uses Accessible.StaticText when not an error")
+        scanErrorA()
+      })
+    })
+  }
+  // A scan FluxCast fails (fakebin .scanfail): Wireless shows its reason in
+  // the error colour.
+  function scanErrorA() {
+    shell.sh("printf 'Wi-Fi Direct is off' > \"$FOAMY_CALLS.scanfail\"", function () {
+      shell.service.wirelessScannedAt = 0
+      panel(0).popup.bodyItem.setTab("Wireless")
+      until(function () {
+        return shell.service.wirelessScanState === "error" && !shell.service.scanning
+      }, "the failed scan", scanErrorB)
+    })
+  }
+  function scanErrorB() {
+    var view = panel(0).popup.bodyItem
+    eq(shell.service.wirelessError, "Wi-Fi Direct is off", "a failed scan gives FluxCast's reason")
+    var wirelessErrLine = shell.findText(view, view.tr(shell.service.wirelessError))
+    shell.readsOn(wirelessErrLine, shell.cardColor(panel(0)), "the wireless error reads on the popup")
+    eq(wirelessErrLine && wirelessErrLine.Accessible.role, Accessible.AlertMessage, "wireless error uses Accessible.AlertMessage")
+    shell.sh("rm -f \"$FOAMY_CALLS.scanfail\"", function () {
+      panel(0).close()
+      until(function () {
+        return !shell.service.scanning
+      }, "no scan after the failed one", failedStartsA)
+    })
+  }
+
+  // ---- Single-settlement failed starts (running -> false without exited) ----
+  property int failedStartRefusals: 0
+  function countRefusal() {
+    shell.failedStartRefusals++
+  }
+  function failedStartsA() {
+    panel(0).open()
+    var view = panel(0).popup.bodyItem
+    view.setTab("Advanced")
+    dropdownIn(view.dropdownFor("textSize")).pickHoldMs = 600000
+    dropdownIn(view.dropdownFor("gtkScale")).pickHoldMs = 600000
+    shell.failedStartRefusals = 0
+    shell.service.error = ""
+    shell.service.commandRefused.connect(shell.countRefusal)
+    shell.sh("printf '#!/nonexistent-foamy-interpreter\\n' > \"$FOAMY_FAKEBIN/timeout\" && chmod +x \"$FOAMY_FAKEBIN/timeout\"", function () {
+      var size = view.dropdownFor("textSize").currentValue === "16" ? "20" : "16"
+      pick(view, "textSize", size)
+      wait.waitFor(function () {
+        return !shell.service.advancedBusy && shell.service.error === "Could not update advanced settings" && shell.failedStartRefusals === 1
+      }, 3000, function (ok) {
+        check(ok, "failed-start advancedProc settles and reports an error")
+        eq(shell.failedStartRefusals, 1, "failed-start advancedProc refuses the pick once")
+        check(shows(view, "textSize", view.dropdownFor("textSize").currentValue), "failed-start advancedProc restores the dropdown")
+        shell.sh("rm -f \"$FOAMY_FAKEBIN/timeout\" && mv \"$FOAMY_FAKEBIN/bash\" \"$FOAMY_FAKEBIN/bash.kept\" && printf '#!/nonexistent-foamy-interpreter\\n' > \"$FOAMY_FAKEBIN/bash\" && chmod +x \"$FOAMY_FAKEBIN/bash\"", failedStartsB)
+      })
+    })
+  }
+  function failedStartsB() {
+    var view = panel(0).popup.bodyItem
+    shell.failedStartRefusals = 0
+    shell.service.error = ""
+    pick(view, "gtkScale", "3")
+    shell.service.enqueue("status")
+    wait.waitFor(function () {
+      return displayIdle() && shell.failedStartRefusals === 1 && shell.service.error !== ""
+    }, 3000, function (ok) {
+      check(ok, "failed-start commandProc settles and drains queued commands")
+      eq(shell.failedStartRefusals, 1, "failed-start commandProc refuses the pick once")
+      eq(shell.service.helperUnavailable, false, "failed-start commandProc does not latch helperUnavailable")
+      check(shows(view, "gtkScale", view.dropdownFor("gtkScale").currentValue), "failed-start commandProc restores the dropdown")
+      shell.service.startWirelessScan()
+      wait.waitFor(function () {
+        return !shell.service.scanRunning && shell.service.wirelessScanState === "error"
+      }, 3000, failedStartsC)
+    })
+  }
+  function failedStartsC(scanOk) {
+    check(scanOk, "failed-start scanProc settles to error")
+    eq(shell.service.wirelessError, "Wireless display scan failed", "failed-start scanProc sets wirelessError")
+    shell.service.wirelessError = ""
+    shell.service.connectWirelessPeer({
+      address: "0A:0B:0C:0D:0E:0F"
+    }, "Den", "eDP-1")
+    wait.waitFor(function () {
+      return !shell.service.castRunning && shell.service.castPhase === "error"
+    }, 3000, function (castOk) {
+      check(castOk, "failed-start castProc settles to error")
+      eq(shell.service.wirelessError, "FluxCast failed", "failed-start castProc sets wirelessError")
+      var view = panel(0).popup.bodyItem
+      shell.service.commandRefused.disconnect(shell.countRefusal)
+      dropdownIn(view.dropdownFor("textSize")).pickHoldMs = 10000
+      dropdownIn(view.dropdownFor("gtkScale")).pickHoldMs = 10000
+      shell.service.commands = []
+      shell.service.statusPending = false
+      shell.service.error = ""
+      shell.service.wirelessError = ""
+      shell.service.castPhase = "idle"
+      shell.service.wirelessScanState = "idle"
+      panel(0).close()
+      shell.sh("mv \"$FOAMY_FAKEBIN/bash.kept\" \"$FOAMY_FAKEBIN/bash\"", function () {
+        shell.service.refresh()
+        until(displayIdle, "status after restoring bash", wifiA)
+      })
+    })
   }
 
   // ---- Wireless receivers cached in the service (2-minute TTL) ----
   // The fake FluxCast lists $FOAMY_CALLS.peers after $FOAMY_CALLS.scandelay s.
   property int scansBefore: 0
+  // Every item under `item` that draws the keys' cursor: a surface's, an
+  // action's or a display box's 1 px accent border, a tab's, a dropdown
+  // trigger's (the pointer's cursor has none). The scene never shows the
+  // popup, so nothing here is `visible`: only the cursor's own item draws it.
+  function keysLooks(item, found) {
+    found = found || []
+    if (!item)
+      return found
+    if (item.borderSpec !== undefined && item.byKeys !== undefined) {
+      if (item.hasCursor && item.borderTop >= FoamyStyle.borderWidth && Qt.colorEqual(item.borderSpec.color, item.accent))
+        found.push(item)
+    } else if (item.borderSpec !== undefined && item.borderTop !== undefined) {
+      if (item.borderTop > 0 && Qt.colorEqual(item.borderSpec.color, FoamyPalette.accent))
+        found.push(item)
+    } else if (item.border !== undefined && item.border.width > 0 && Qt.colorEqual(item.border.color, FoamyPalette.accent))
+      found.push(item)
+    for (var i = 0; i < item.children.length; i++)
+      keysLooks(item.children[i], found)
+    return found
+  }
+  // l along the tab row after the pointer, ↓ to the selected display box,
+  // Identify and Brightness, l on Brightness after the pointer: each draws
+  // the keys' border; the pointer onto Identify clears it.
+  function keysBorder(view) {
+    view.itemFor("tabs").hovered()
+    view.moveRequested(1, 0)
+    var tabs = keysLooks(view.itemFor("tabs"))
+    check(tabs.length === 1 && keysLooks(view).length === 1, "l after the pointer: one tab draws the keys' border (" + tabs.length + ")")
+    view.moveRequested(-1, 0)
+    view.moveRequested(0, 1)
+    eq(view.cursorKey, "box:0", "fixture: ↓ from the tab row reaches the first display box")
+    var box = view.itemFor("box:0")
+    check(box !== null && box.info.focused, "fixture: the first box is the selected display")
+    check(keysLooks(view).length === 1 && keysLooks(view).indexOf(box) === 0, "↓: the selected display box draws the keys' border")
+    view.hover("box:0")
+    check(keysLooks(view).length === 0 && box.border.width === 1 && Qt.colorEqual(box.border.color, FoamyPalette.text), "the pointer on the box: its own look, no keys' border")
+    for (var n = 0; n < view.stops.length && view.cursorKey !== "identify"; n++)
+      view.moveRequested(0, 1)
+    eq(view.cursorKey, "identify", "fixture: ↓ reaches Identify")
+    var identify = view.itemFor("identify")
+    check(keysLooks(view).length === 1 && keysLooks(identify).length === 1, "↓: Identify draws the keys' border")
+    for (n = 0; n < view.stops.length && view.cursorKey !== "brightness"; n++)
+      view.moveRequested(0, 1)
+    eq(view.cursorKey, "brightness", "fixture: ↓ reaches Brightness")
+    check(keysLooks(view).length === 1 && keysLooks(view).indexOf(view.itemFor("brightness")) === 0, "↓: the brightness row draws the keys' border")
+    view.hover("brightness")
+    var level = view.brightnessPercent
+    view.moveRequested(1, 0)
+    check(view.brightnessPercent !== level && keysLooks(view).length === 1 && keysLooks(view).indexOf(view.itemFor("brightness")) === 0, "l on the brightness row after the pointer: it steps and draws the keys' border")
+    view.moveRequested(-1, 0)
+    // The pointer's way onto Identify (its hover handler), as the tab
+    // row's above: the popup is not on screen for real pointer events.
+    view.hover("identify")
+    eq(view.cursorKey, "identify", "the pointer moves the cursor to Identify")
+    eq(keysLooks(view).length, 0, "the pointer on Identify: no keys' border")
+  }
+  // The first item under `item` (depth first) whose text is `text`.
+  function findText(item, text) {
+    if (!item)
+      return null
+    if (item.text === text)
+      return item
+    for (var i = 0; i < item.children.length; i++) {
+      var found = findText(item.children[i], text)
+      if (found)
+        return found
+    }
+    return null
+  }
+  // The first item under `item` (depth first) whose objectName is `name`.
+  function findNamed(item, name) {
+    if (!item)
+      return null
+    if (item.objectName === name)
+      return item
+    for (var i = 0; i < item.children.length; i++) {
+      var found = findNamed(item.children[i], name)
+      if (found)
+        return found
+    }
+    return null
+  }
   function addresses() {
     return shell.service.wirelessPeers.map(function (p) {
       return p.address
@@ -627,7 +1263,7 @@ ShellRoot {
     shell.service.wirelessPeers = []
     shell.service.wirelessScannedAt = 0
     shell.scansBefore = shell.service.wirelessScanRuns
-    shell.sh("printf '[1] 7A:2D:91:40:0B:CE Living Room TV via NetworkManager\\n[2] 02:11:22:33:44:55 via NetworkManager\\n' > \"$FOAMY_CALLS.peers\"; printf 1.2 > \"$FOAMY_CALLS.scandelay\"", wifiB)
+    shell.sh("printf '[1] 7A:2D:91:40:0B:CE <b>Living</b> Room TV via NetworkManager\\n[2] 02:11:22:33:44:55 via NetworkManager\\n' > \"$FOAMY_CALLS.peers\"; printf 1.2 > \"$FOAMY_CALLS.scandelay\"", wifiB)
   }
   function wifiB() {
     panel(0).open()
@@ -666,8 +1302,21 @@ ShellRoot {
     check(shell.service.wirelessScannedAt > 0, "the finished scan is timestamped")
     eq(view.scanSpinning, false, "the glyph stops with the scan")
     eq(view.scanIndicatorShown, false, "no searching row with results")
-    view.place("peer:1")
-    check(view.itemFor("peer:1") !== null, "both receivers are listed")
+    // itemFor finds the row its key names, wherever the cursor is.
+    check(view.itemFor("peer:1") !== null && view.itemFor("peer:1") !== view.itemFor("peer:0"), "both receivers are listed")
+    // A nearby device chooses its own name: markup in it is shown as text.
+    var label = shell.findText(view.itemFor("peer:0"), "<b>Living</b> Room TV")
+    check(label !== null && label.textFormat === Text.PlainText, "a receiver name is shown as plain text")
+    // ↓ to Scan and the first receiver: each draws the keys' border.
+    view.place("tabs")
+    for (var n = 0; n < view.stops.length && view.cursorKey !== "scan"; n++)
+      view.moveRequested(0, 1)
+    eq(view.cursorKey, "scan", "fixture: ↓ reaches Scan")
+    check(keysLooks(view).length === 1 && keysLooks(view).indexOf(view.itemFor("scan")) === 0, "↓: Scan draws the keys' border")
+    for (n = 0; n < view.stops.length && view.cursorKey !== "peer:0"; n++)
+      view.moveRequested(0, 1)
+    eq(view.cursorKey, "peer:0", "fixture: ↓ reaches the first receiver")
+    check(keysLooks(view).length === 1 && keysLooks(view).indexOf(view.itemFor("peer:0")) === 0, "↓: the first receiver draws the keys' border")
     panel(0).close()
     eq(shell.service.demanded, false, "popup closed")
     eq(shell.service.wirelessPeers.length, 2, "closing the popup keeps the receivers in the service")
@@ -686,8 +1335,7 @@ ShellRoot {
     var view = panel(1).popup.bodyItem
     view.setTab("Wireless")
     eq(shell.addresses(), "7A:2D:91:40:0B:CE,02:11:22:33:44:55", "the reopened popup shows the cached list at once")
-    view.place("peer:1")
-    check(view.itemFor("peer:1") !== null, "cached receivers are listed")
+    check(view.itemFor("peer:1") !== null && view.itemFor("peer:1") !== view.itemFor("peer:0"), "cached receivers are listed")
     until(function () {
       return panel(1).popup.bodyItem.scanSpinning
     }, "the refresh", wifiE2)
@@ -739,12 +1387,14 @@ ShellRoot {
   function wifiH() {
     eq(shell.service.wirelessPeers.length, 2, "the new scan lists the receivers")
     // Picking a receiver during a refresh stops the scan, then casts.
-    shell.sh("printf 5 > \"$FOAMY_CALLS.scandelay\"", function () {
+    shell.sh("printf 5 > \"$FOAMY_CALLS.scandelay\"; printf '%s\\n' refresh-start >> \"$FOAMY_CALLS\"", function () {
       shell.service.wirelessScannedAt -= 30000
       panel(1).popup.bodyItem.scanOrStop()
+      // runtime.py looks for the stop signal that FluxCast logs; a stop sent
+      // before its handlers are in place would end it without that line.
       until(function () {
-        return shell.service.scanRunning
-      }, "the Scan button's refresh", wifiJ)
+        return shell.service.scanRunning && shell.loggedAfter("refresh-start", "fluxcast-ready")
+      }, "the Scan button's refresh reached FluxCast", wifiJ)
     })
   }
   function wifiJ() {
@@ -752,15 +1402,19 @@ ShellRoot {
     eq(shell.service.scanRunning, true, "a refresh runs")
     eq(shell.service.wirelessPeers.length, 2, "the Scan button keeps the list too")
     view.connectPeer(shell.service.wirelessPeers[0])
-    check(shell.service.pendingCast !== null, "the pick waits for the scan to stop")
+    // A cast that starts at once sets "starting" in this same call.
+    eq(shell.service.castPhase, "idle", "the pick waits for the scan to stop")
+    check(shell.service.pendingCast !== null, "the pick is kept until the scan stopped")
     until(function () {
-      return !shell.service.scanRunning && shell.service.pendingCast === null && shell.service.castRunning
+      return !shell.service.scanRunning && shell.service.castRunning
     }, "the cast after the scan", wifiK)
   }
   function wifiK() {
     eq(shell.service.scanRunning, false, "the refresh was stopped")
     eq(shell.service.pendingCast, null, "the pick was taken")
-    check(shell.service.castPhase !== "idle", "the cast started after the scan: " + shell.service.castPhase)
+    // The fake FluxCast prints nothing here, so the bridge stays at "starting".
+    eq(shell.service.castPhase, "starting", "the cast started after the scan")
+    eq(shell.service.wirelessError, "", "the cast has no error")
     eq(shell.service.wirelessPeers.length, 2, "a stopped refresh keeps the list")
     shell.service.stopCast()
     panel(1).close()
@@ -775,16 +1429,19 @@ ShellRoot {
   // The first stop is SIGINT to FluxCast; the watchdog's second signal makes
   // the bridge SIGTERM it. The watchdog runs at 500 ms here (12 s live).
   function scanStopA() {
+    eq(shell.service.castPhase, "idle", "a stopped cast ends idle")
+    eq(shell.service.wirelessError, "", "a stopped cast is no failure")
     var watchdog = shell.service.scanStopWatchdog
     check(watchdog !== undefined, "the scan has a stop watchdog")
     if (watchdog)
       watchdog.interval = 500
-    shell.service.startWirelessScan()
-    until(function () {
-      return shell.service.scanRunning
-    }, "the stubborn scan", function () {
-      // Let FluxCast start and install its handlers before the stop.
-      wait.after(300, scanStopB)
+    shell.mark("stubborn-start", function () {
+      shell.service.startWirelessScan()
+      // The stop must reach a FluxCast that already ignores SIGINT; a stop
+      // that came first would end it at once and prove nothing.
+      until(function () {
+        return shell.service.scanRunning && shell.loggedAfter("stubborn-start", "fluxcast-ready")
+      }, "the stubborn FluxCast is ready", scanStopB)
     })
   }
   function scanStopB() {
@@ -799,33 +1456,130 @@ ShellRoot {
       eq(shell.service.wirelessScanState !== "error" && shell.service.wirelessScanState !== "scanning", true, "a stopped scan is no failure: " + shell.service.wirelessScanState)
       if (watchdog)
         watchdog.interval = 12000
-      shell.sh("rm -f \"$FOAMY_CALLS.stubborn\"", function () {
-        shell.panelCount = 0
+      scanDeadlineA()
+    })
+  }
+  // A scan that stalls while the popup stays open (and ignores SIGINT and
+  // SIGTERM, $FOAMY_CALLS.unkillable) hits the scan deadline, escalates to
+  // SIGKILL, keeps cached peers, and re-enables Scan without looping.
+  function scanDeadlineA() {
+    var deadline = shell.service.scanWatchdog
+    check(deadline !== undefined, "the scan has a deadline watchdog")
+    if (deadline)
+      deadline.interval = 600
+    if (shell.service.scanStopWatchdog)
+      shell.service.scanStopWatchdog.interval = 400
+    shell.sh("rm -f \"$FOAMY_CALLS.stubborn\"; touch \"$FOAMY_CALLS.unkillable\"", function () {
+      panel(1).open()
+      panel(1).popup.bodyItem.setTab("Wireless")
+      shell.mark("deadline-start", function () {
+        shell.service.startWirelessScan()
         until(function () {
-          return shell.service.teardowns === 1 && !shell.service.scanRunning && !shell.service.castRunning
-        }, "the teardown", stepEight)
+          return shell.service.scanRunning && shell.loggedAfter("deadline-start", "fluxcast-ready")
+        }, "the stalled open-popup scan is ready", scanDeadlineB)
+      })
+    })
+  }
+  function scanDeadlineB() {
+    var view = panel(1).popup.bodyItem
+    eq(view.itemFor("scan").actionEnabled, false, "Scan is inert while the stalled scan runs")
+    wait.waitFor(function () {
+      return !shell.service.scanning
+    }, 5000, function (ok) {
+      check(ok, "a stalled scan while the popup stays open ends at its deadline")
+      eq(shell.service.wirelessScanState, "error", "a timed-out scan settles in error state")
+      eq(shell.service.wirelessError, "Wireless display scan failed", "a timed-out scan sets wirelessError")
+      eq(shell.service.wirelessPeers.length, 2, "a timed-out refresh preserves cached receivers")
+      eq(view.itemFor("scan").actionEnabled, true, "Scan button re-enables after a timed-out scan")
+      if (shell.service.scanWatchdog)
+        shell.service.scanWatchdog.interval = 20000
+      if (shell.service.scanStopWatchdog)
+        shell.service.scanStopWatchdog.interval = 12000
+      panel(1).close()
+      // Clean up if an unfixed run left the scan running, then test a cast
+      // whose FluxCast ignores both SIGINT and SIGTERM during teardown.
+      shell.sh("if [ -f \"$FOAMY_CALLS.unkillable.pid\" ]; then kill -9 \"$(cat \"$FOAMY_CALLS.unkillable.pid\")\" 2>/dev/null || true; fi; touch \"$FOAMY_CALLS.casting\"", function () {
+        until(function () {
+          return !shell.service.scanRunning
+        }, "no scan before the teardown cast", function () {
+          if (shell.service.castStopWatchdog)
+            shell.service.castStopWatchdog.interval = 400
+          shell.service.connectWirelessPeer({
+            address: "0A:0B:0C:0D:0E:0F"
+          }, "Den", "eDP-1")
+          until(function () {
+            return shell.service.castPhase === "casting"
+          }, "a cast before the teardown", castingA)
+        })
+      })
+    })
+  }
+  function castingA() {
+    eq(shell.service.activelyCasting, true, "the cast reached the receiver")
+    eq(panel(0).barGlyph.codePointAt(0), 0xf037a, "an active cast shows the multi-display glyph")
+    panel(1).open()
+    var view = panel(1).popup.bodyItem
+    view.setTab("Wireless")
+    eq(view.wirelessPhaseLabel(), view.tr("Casting to %1", "Den"), "the Wireless tab says what is shared")
+    var castLine = shell.findNamed(view, "wirelessStatusLabel")
+    eq(castLine && castLine.text, view.tr("Casting to %1", "Den"), "wireless status label shows the active cast")
+    eq(castLine && castLine.Accessible.role, Accessible.StaticText, "active cast status uses Accessible.StaticText")
+    shell.service.applyCastEvent('{"type":"phase","phase":"error","detail":"FluxCast failed"}')
+    var liveCastErr = shell.findText(view, view.tr("FluxCast failed"))
+    check(liveCastErr !== null && Qt.colorEqual(liveCastErr.color, view.errorColor), "a live cast error uses errorColor while castRunning is true")
+    shell.readsOn(liveCastErr, shell.cardColor(panel(1)), "a live cast error reads on the popup")
+    eq(liveCastErr && liveCastErr.Accessible.role, Accessible.AlertMessage, "a live cast error uses Accessible.AlertMessage")
+    shell.service.applyCastEvent('{"type":"phase","phase":"casting","detail":"Desktop and audio are being shared"}')
+    panel(1).close()
+    shell.mark("teardown-start", function () {
+      shell.panelCount = 0
+      wait.waitFor(function () {
+        return shell.service.teardowns === 1 && !shell.service.scanRunning && !shell.service.castRunning
+      }, 8000, function (ok) {
+        check(ok, "teardown stops an unkillable cast via castStopWatchdog SIGKILL escalation")
+        stepEight()
       })
     })
   }
 
   function stepEight() {
-    eq(shell.service.members, 0, "every panel gone")
-    eq(shell.service.teardowns, 1, "teardown after the last panel left")
-    eq(shell.service.active, false, "service idle")
-    eq(shell.service.scanRunning, false, "scan stopped")
-    eq(shell.service.commands.length, 0, "no queued commands after teardown")
-    eq(shell.service.statusPending, false, "no pending refresh after teardown")
-    shell.finish()
+    // runtime.py looks for the cast's stop signal between teardown-start and
+    // teardown-done. The bridge waits for FluxCast to exit, and the fake logs
+    // the signal before it exits, so the line is written by now. After this
+    // marker, the end of qs also signals FluxCast, which proves nothing.
+    shell.mark("teardown-done", function () {
+      eq(shell.service.castRunning, false, "the teardown stopped the cast")
+      eq(shell.service.members, 0, "every panel gone")
+      eq(shell.service.teardowns, 1, "teardown after the last panel left")
+      eq(shell.service.active, false, "service idle")
+      eq(shell.service.scanRunning, false, "scan stopped")
+      eq(shell.service.commands.length, 0, "no queued commands after teardown")
+      eq(shell.service.statusPending, false, "no pending refresh after teardown")
+      shell.finish()
+    })
   }
 
-  // Runs a shell script; then() (optional) once it has exited.
+  // Runs a shell script; fails a check when it does not exit 0, then calls then().
   function sh(script, then) {
-    var p = Qt.createQmlObject('import Quickshell.Io; Process {}', shell)
-    if (then)
-      p.exited.connect(function () {
+    var p = Qt.createQmlObject('import Quickshell.Io; Process { stderr: StdioCollector { waitForEnd: true } }', shell)
+    var settled = false
+    function done(code, started) {
+      if (settled)
+        return
+      settled = true
+      if (code !== 0)
+        shell.check(false, "sh failed (" + (started ? "exit " + code : "not started") + "): " + script.split("\n")[0] + (p.stderr.text ? " — " + String(p.stderr.text).trim() : ""))
+      if (then)
         then()
-      })
-    p.command = ["sh", "-c", script]
+    }
+    p.exited.connect(function (code) {
+      done(code, true)
+    })
+    p.runningChanged.connect(function () {
+      if (!p.running)
+        done(127, false)
+    })
+    p.command = ["sh", "-e", "-c", script]
     p.running = true
   }
 

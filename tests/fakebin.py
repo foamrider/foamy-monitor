@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shared fakes for the offscreen runtime tests: hyprctl, brightness, gsettings,
-the text-size script and FluxCast.
+the text-size script, FluxCast, ffmpeg and a logging bash.
 
 Each fake is a small script written into a temporary bin directory. They log
 every call to $FOAMY_CALLS and never touch the
@@ -8,7 +8,9 @@ live session, displays or DDC buses.
 """
 
 import json
+import os
 import stat
+import sys
 from pathlib import Path
 
 
@@ -60,10 +62,16 @@ if args[:1] == ["monitors"]:
     snapshot = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "monitors.json")).read()
     delay = os.environ["FOAMY_CALLS"] + ".hyprdelay"
     if os.path.exists(delay):
+        # The line tells a waiting test that the snapshot is taken.
+        with open(os.environ["FOAMY_CALLS"], "a") as log:
+            log.write("hyprctl-read\\n")
         time.sleep(float(open(delay).read() or 0))
     print(snapshot)
 elif args[:1] == ["configerrors"]:
     pass
+elif args[:1] == ["setcursor"] and os.path.exists(os.environ["FOAMY_CALLS"] + ".hyprcursorfail"):
+    sys.stderr.write("setcursor refused\\n")
+    sys.exit(1)
 elif args[:1] in (["eval"], ["reload"], ["setcursor"]):
     print("ok")
 """,
@@ -97,9 +105,26 @@ if any(a.endswith("%") for a in sys.argv[1:]):
     sys.exit(0)
 print(open(level).read().strip() if os.path.exists(level) else "%d" % BRIGHTNESS)
 """,
-        "gsettings": LOGGER + 'print("24" if "cursor-size" in sys.argv else "\'Adwaita\'")\n',
+        "gsettings": LOGGER
+        + """
+# A cursor size the desktop refuses while $FOAMY_CALLS.cursorfail exists.
+if sys.argv[1:2] == ["set"] and os.path.exists(os.environ["FOAMY_CALLS"] + ".cursorfail"):
+    sys.stderr.write("cursor size refused\\n")
+    sys.exit(1)
+size = os.environ["FOAMY_CALLS"] + ".cursor-size"
+if sys.argv[1:2] == ["set"]:
+    with open(size, "w") as out:
+        out.write(sys.argv[-1])
+elif "cursor-size" in sys.argv:
+    print(open(size).read() if os.path.exists(size) else "24")
+else:
+    print("'Adwaita'")
+""",
         "omarchy-display-text-size": LOGGER
         + """
+# A job that runs until the test removes $FOAMY_CALLS.texthold.
+while os.path.exists(os.environ["FOAMY_CALLS"] + ".texthold"):
+    time.sleep(0.05)
 if os.path.exists(os.environ["FOAMY_CALLS"] + ".textfail"):
     sys.stderr.write("text size refused\\n")
     sys.exit(1)
@@ -108,7 +133,11 @@ if os.path.exists(os.environ["FOAMY_CALLS"] + ".textfail"):
         # With $FOAMY_CALLS.peers present a scan instead finishes after
         # $FOAMY_CALLS.scandelay seconds (default 0.8) and prints those peers
         # (FluxCast's "[n] MAC name via source" lines). With
-        # $FOAMY_CALLS.stubborn present it ignores SIGINT.
+        # $FOAMY_CALLS.stubborn present it ignores SIGINT. With
+        # $FOAMY_CALLS.scanfail present a scan fails at once: an "ERROR:" line
+        # with that file's reason, exit 1. A "fluxcast-ready"
+        # line in $FOAMY_CALLS says its signal handlers are in place. With
+        # $FOAMY_CALLS.casting present a cast reaches its receiver.
         "fluxcast": LOGGER
         + """
 import signal
@@ -118,28 +147,56 @@ def stop(number, _frame):
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
-if os.path.exists(os.environ["FOAMY_CALLS"] + ".stubborn"):
+if os.path.exists(os.environ["FOAMY_CALLS"] + ".unkillable"):
+    # A FluxCast that ignores both SIGINT and SIGTERM: only SIGKILL ends it.
+    def ignore(number, _frame):
+        with open(os.environ["FOAMY_CALLS"], "a") as log:
+            log.write("fluxcast-ignored\\t%d\\n" % number)
+    signal.signal(signal.SIGINT, ignore)
+    signal.signal(signal.SIGTERM, ignore)
+    with open(os.environ["FOAMY_CALLS"] + ".unkillable.pid", "w") as pid:
+        pid.write(str(os.getpid()))
+elif os.path.exists(os.environ["FOAMY_CALLS"] + ".stubborn"):
     # A FluxCast that ignores its cleanup signal (SIGINT): only SIGTERM ends it.
     def ignore(number, _frame):
         with open(os.environ["FOAMY_CALLS"], "a") as log:
             log.write("fluxcast-ignored\\t%d\\n" % number)
     signal.signal(signal.SIGINT, ignore)
+with open(os.environ["FOAMY_CALLS"], "a") as log:
+    log.write("fluxcast-ready\\n")
+fail = os.environ["FOAMY_CALLS"] + ".scanfail"
+if "--wfd-scan" in sys.argv and os.path.exists(fail):
+    print("ERROR: " + open(fail).read(), flush=True)
+    sys.exit(1)
 peers = os.environ["FOAMY_CALLS"] + ".peers"
 if "--wfd-scan" in sys.argv and os.path.exists(peers):
     delay = os.environ["FOAMY_CALLS"] + ".scandelay"
     time.sleep(float(open(delay).read()) if os.path.exists(delay) else 0.8)
     print(open(peers).read(), flush=True)
     sys.exit(0)
+if "--wfd-peer" in sys.argv and os.path.exists(os.environ["FOAMY_CALLS"] + ".casting"):
+    # The receiver accepted the stream: the bridge reports "casting".
+    print("[FluxCast WFD RTSP] PLAY accepted; media stream started.", flush=True)
 time.sleep(30)
 """,
-        "python3": """#!/bin/sh
-printf 'python3\\t%s\\n' "$*" >> "$FOAMY_CALLS"
-exec /usr/bin/python3 "$@"
+        # Every helper run starts as `bash -c 'exec … foamy-monitor-helper'`
+        # (kit/FoamyNative.js), so this logs the runs that call no other fake
+        # (the helper's dependency check), tab-separated like the others.
+        "bash": """#!/bin/sh
+(IFS='\t'; printf 'bash\\t%s\\n' "$*") >> "${FOAMY_CALLS:-/dev/null}"
+exec /usr/bin/bash "$@"
 """,
+        # The helper checks for ffmpeg before a cast; this keeps the machine's
+        # own ffmpeg (or its absence) out of the runtime tests.
+        "ffmpeg": "#!/bin/sh\nexit 0\n",
+        # Bare `python3` on PATH hits mise shims in developer shells; runtime
+        # scenes must use $FOAMY_PYTHON instead, and the plugin itself is Rust.
+        "python3": "#!/bin/sh\necho 'bare python3 on PATH (use FOAMY_PYTHON)' >&2\nexit 99\n",
     }
+    shebang = f"#!{os.path.realpath(sys.executable)} -I\n"
     for name, body in scripts.items():
         path = directory / name
-        text = body if body.startswith("#!") else "#!/usr/bin/python3\n" + body.replace("BRIGHTNESS", str(brightness))
+        text = body if body.startswith("#!") else shebang + body.replace("BRIGHTNESS", str(brightness))
         path.write_text(text)
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return directory

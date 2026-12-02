@@ -8,7 +8,7 @@ use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Access, access};
@@ -22,10 +22,24 @@ use crate::py;
 /// Exit status for "a package is missing" (127 before: helpers never exit
 /// 126 or 127, which mean "no helper for this CPU" to the shell).
 pub const MISSING: u8 = 69;
-/// The scan's output kept for parsing; more is read and dropped.
+/// The scan's output kept for parsing; more is read and dropped, and the
+/// scan then fails, so a cut peer list never looks complete.
 const SCAN_OUTPUT: usize = 4 << 20;
 /// A longer cast log line is cut here (the rest of the line is dropped).
 const LINE_LIMIT: usize = 64 << 10;
+/// Grace given to FluxCast's own SIGINT cleanup before escalating to SIGTERM.
+const STOP_TERM_AFTER: Duration = Duration::from_secs(12);
+/// Grace given to SIGTERM of FluxCast's process group before SIGKILL.
+const STOP_KILL_AFTER: Duration = Duration::from_secs(2);
+/// Grace given to SIGTERM of a timed-out scan before SIGKILL.
+const SCAN_KILL_AFTER: Duration = Duration::from_secs(1);
+
+/// Hard wall-clock deadline for `fluxcast --wfd-scan --wfd-timeout N`: `N`
+/// plus startup/teardown slack (15 s at the default 8 s timeout, 3 s at 1 s).
+fn scan_budget(timeout_secs: i64) -> Duration {
+    let base = u64::try_from(timeout_secs).unwrap_or(8);
+    Duration::from_secs(base.saturating_add(base.clamp(2, 7)))
+}
 
 fn emit(payload: &Value) {
     let mut line = serde_json::to_string(payload).unwrap_or_default();
@@ -198,29 +212,98 @@ fn start(args: &[String]) -> io::Result<(Child, PipeReader)> {
     Ok((child, reader))
 }
 
-/// What a stop signal does: the first asks FluxCast to clean up (SIGINT to
-/// it), every later one escalates to SIGTERM for its whole process group.
+fn signal_group_or_proc(pid: Pid, signal: Signal) {
+    if kill_process_group(pid, signal).is_err() {
+        let _ = kill_process(pid, signal);
+    }
+}
+
+/// Manages stopping FluxCast:
+/// - External stop signals escalate `SIGINT` (1st) -> `SIGTERM` group (2nd,
+///   or after [`STOP_TERM_AFTER`]) -> `SIGKILL` group (3rd, or after
+///   [`STOP_KILL_AFTER`]).
+/// - For `scan`, an optional `scan_deadline` terminates a stalled FluxCast
+///   with `SIGTERM` group -> `SIGKILL` group without marking the scan as
+///   caller-cancelled (`requested()` stays false, `timed_out` becomes true).
 struct Stopper {
     cast: bool,
     count: u32,
+    timed_out: bool,
+    scan_deadline: Option<Instant>,
+    next_escalation: Option<Instant>,
 }
 
 impl Stopper {
+    fn new(cast: bool, scan_deadline: Option<Instant>) -> Self {
+        Self {
+            cast,
+            count: 0,
+            timed_out: false,
+            scan_deadline,
+            next_escalation: None,
+        }
+    }
+
     fn stop(&mut self, child: Option<&Child>) {
+        if self.timed_out && self.count < 2 {
+            self.count = 2;
+        }
         self.count += 1;
+        self.scan_deadline = None;
         if self.cast {
             emit(
                 &json!({"type": "phase", "phase": "stopping", "detail": "Stopping the cast cleanly"}),
             );
         }
+        let now = Instant::now();
+        self.next_escalation = match self.count {
+            1 => Some(now + STOP_TERM_AFTER),
+            2 => Some(now + STOP_KILL_AFTER),
+            _ => None,
+        };
         let Some(child) = child else { return };
         let Some(pid) = Pid::from_raw(child.id() as i32) else {
             return;
         };
-        if self.count == 1 {
-            let _ = kill_process(pid, Signal::INT);
-        } else if kill_process_group(pid, Signal::TERM).is_err() {
-            let _ = kill_process(pid, Signal::TERM);
+        match self.count {
+            1 => {
+                let _ = kill_process(pid, Signal::INT);
+            }
+            2 => signal_group_or_proc(pid, Signal::TERM),
+            _ => signal_group_or_proc(pid, Signal::KILL),
+        }
+    }
+
+    /// Fires any due scan deadline or stop escalation and returns the wait
+    /// until the next scheduled deadline, if any.
+    fn advance(&mut self, child: Option<&Child>) -> Option<Duration> {
+        let now = Instant::now();
+        if let Some(deadline) = self.scan_deadline
+            && now >= deadline
+        {
+            self.scan_deadline = None;
+            self.timed_out = true;
+            self.next_escalation = Some(now + SCAN_KILL_AFTER);
+            if let Some(pid) = child.and_then(|c| Pid::from_raw(c.id() as i32)) {
+                signal_group_or_proc(pid, Signal::TERM);
+            }
+        }
+        if let Some(escalation) = self.next_escalation
+            && now >= escalation
+        {
+            if self.timed_out && self.count == 0 {
+                self.next_escalation = None;
+                if let Some(pid) = child.and_then(|c| Pid::from_raw(c.id() as i32)) {
+                    signal_group_or_proc(pid, Signal::KILL);
+                }
+            } else {
+                self.stop(child);
+            }
+        }
+        match (self.scan_deadline, self.next_escalation) {
+            (Some(a), Some(b)) => Some(a.min(b).saturating_duration_since(Instant::now())),
+            (Some(a), None) | (None, Some(a)) => Some(a.saturating_duration_since(Instant::now())),
+            (None, None) => None,
         }
     }
 
@@ -279,8 +362,8 @@ fn wait_ready(
     result
 }
 
-/// Reads FluxCast's output until it ends, handling stop signals; `chunk`
-/// gets each piece read.
+/// Reads FluxCast's output until it ends, handling stop signals and deadlines;
+/// `chunk` gets each piece read.
 fn pump(
     child: &Child,
     mut output: PipeReader,
@@ -291,7 +374,8 @@ fn pump(
     let mut buffer = vec![0u8; 16 * 1024];
     let mut open = true;
     while open {
-        for ready in wait_ready(Some(&output), stops, None) {
+        let wait = stopper.advance(Some(child));
+        for ready in wait_ready(Some(&output), stops, wait) {
             match ready {
                 Ready::Signal => {
                     for _ in 0..drain_signals(stops) {
@@ -318,13 +402,17 @@ fn pump(
     }
 }
 
-/// Waits for FluxCast to exit, still handling stop signals.
+/// Waits for FluxCast to exit, still handling stop signals and deadlines.
 fn reap(mut child: Child, stops: &mut PipeReader, stopper: &mut Stopper) -> io::Result<ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        for ready in wait_ready(None, stops, Some(Duration::from_millis(20))) {
+        let due = stopper.advance(Some(&child));
+        let wait = due.map_or(Duration::from_millis(20), |d| {
+            d.min(Duration::from_millis(20))
+        });
+        for ready in wait_ready(None, stops, Some(wait)) {
             if let Ready::Signal = ready {
                 for _ in 0..drain_signals(stops) {
                     stopper.stop(Some(&child));
@@ -362,7 +450,7 @@ fn start_error(error: &io::Error) -> String {
 /// detected" line.
 pub fn parse_scan_output(output: &str) -> Vec<Value> {
     let mut peers: Vec<Value> = Vec::new();
-    for raw in py::splitlines(output) {
+    for raw in py::text_lines(output) {
         let line = py::rstrip(raw);
         if let Some((index, address, tail)) = peer_line(line) {
             let tail = py::strip(tail);
@@ -376,7 +464,7 @@ pub fn parse_scan_output(output: &str) -> Vec<Value> {
             peers.push(json!({
                 "index": index,
                 "address": address.to_ascii_uppercase(),
-                "name": py::strip(name),
+                "name": one_line(py::strip(name)),
                 "source": py::strip(source),
                 "wfdCapable": false,
             }));
@@ -389,6 +477,14 @@ pub fn parse_scan_output(output: &str) -> Vec<Value> {
         }
     }
     peers
+}
+
+/// A receiver name as one line: NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR
+/// (Unicode's line ends other than `\r` and `\n`, which end a scan line)
+/// become spaces. A plain-text label breaks its line at U+2028, so one
+/// receiver row would look like two.
+fn one_line(name: &str) -> String {
+    name.replace(['\u{85}', '\u{2028}', '\u{2029}'], " ")
 }
 
 /// `^\s*\[(\d+)]\s+([0-9a-fA-F:]{17})(?:\s+(.*))?$`
@@ -435,18 +531,18 @@ pub fn phase_for_line(line: &str) -> Option<(&'static str, String)> {
     if line.contains("PLAY accepted; media stream started") {
         return Some(("casting", "Desktop and audio are being shared".into()));
     }
-    if line.contains(" ERROR:") || line.starts_with("ERROR:") {
-        let detail = py::strip(line.rsplit_once("ERROR:").map_or(line, |(_, after)| after));
-        return Some((
-            "error",
-            if detail.is_empty() {
-                "FluxCast failed".into()
-            } else {
-                detail.into()
-            },
-        ));
-    }
-    None
+    error_detail(line).map(|detail| ("error", detail.to_owned()))
+}
+
+/// The reason a FluxCast "ERROR:" log line gives: the text after its first
+/// marker (at the start of the line or after a space), possibly empty. A
+/// scan and a cast read the same line the same way.
+fn error_detail(line: &str) -> Option<&str> {
+    let after = match line.strip_prefix("ERROR:") {
+        Some(after) => after,
+        None => line.split_once(" ERROR:")?.1,
+    };
+    Some(py::strip(after))
 }
 
 pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
@@ -455,10 +551,7 @@ pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
         emit(&dependencies);
         return MISSING;
     }
-    let mut stopper = Stopper {
-        cast: false,
-        count: 0,
-    };
+    let mut stopper = Stopper::new(false, Some(Instant::now() + scan_budget(args.timeout)));
     let command = [
         "--wfd-scan".to_owned(),
         "--wfd-timeout".to_owned(),
@@ -478,8 +571,10 @@ pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
         }
     };
     let mut text = Vec::new();
+    let mut overflow = false;
     pump(&child, output, &mut stops, &mut stopper, |chunk| {
         let room = SCAN_OUTPUT.saturating_sub(text.len());
+        overflow |= chunk.len() > room;
         text.extend_from_slice(&chunk[..chunk.len().min(room)]);
     });
     let code = match reap(child, &mut stops, &mut stopper) {
@@ -495,17 +590,22 @@ pub fn scan(args: &ScanArgs, mut stops: PipeReader) -> u8 {
         emit(&json!({"ok": false, "error": "Scan cancelled", "peers": []}));
         return 130;
     }
-    if code != 0 {
-        let message = py::splitlines(&output)
-            .into_iter()
-            .map(py::strip)
-            .rfind(|line| line.contains("ERROR:"))
-            .map(|line| {
-                py::strip(line.split_once("ERROR:").map_or(line, |(_, after)| after)).to_owned()
-            })
-            .unwrap_or_else(|| "Wireless display scan failed".into());
+    if stopper.timed_out || code != 0 {
+        // A bare "ERROR:" line gives no reason: an earlier one may.
+        let message = py::text_lines(&output)
+            .filter_map(|line| error_detail(py::rstrip(line)))
+            .rfind(|detail| !detail.is_empty())
+            .unwrap_or("Wireless display scan failed");
         emit(&json!({"ok": false, "error": message, "peers": []}));
-        return exit_status(code);
+        return if stopper.timed_out {
+            1
+        } else {
+            exit_status(code)
+        };
+    }
+    if overflow {
+        emit(&json!({"ok": false, "error": "Wireless display scan failed", "peers": []}));
+        return 1;
     }
     emit(&json!({"ok": true, "error": "", "peers": peers}));
     0
@@ -527,7 +627,6 @@ fn mac_address(text: &str) -> bool {
 struct Lines {
     pending: Vec<u8>,
     carriage: bool,
-    overlong: bool,
 }
 
 impl Lines {
@@ -543,11 +642,8 @@ impl Lines {
                 self.carriage = b == b'\r';
                 line(&self.pending);
                 self.pending.clear();
-                self.overlong = false;
             } else if self.pending.len() < LINE_LIMIT {
                 self.pending.push(b);
-            } else {
-                self.overlong = true;
             }
         }
     }
@@ -590,10 +686,7 @@ pub fn cast(args: &CastArgs, mut stops: PipeReader) -> u8 {
         args.timeout.to_string(),
     ];
     emit(&json!({"type": "phase", "phase": "starting", "detail": "Preparing FluxCast"}));
-    let mut stopper = Stopper {
-        cast: true,
-        count: 0,
-    };
+    let mut stopper = Stopper::new(true, None);
     let (child, output) = match start(&command) {
         Ok(started) => started,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -615,10 +708,19 @@ pub fn cast(args: &CastArgs, mut stops: PipeReader) -> u8 {
         if line.is_empty() {
             return;
         }
-        if let Some((phase, detail)) = phase_for_line(line) {
+        if let Some((phase, mut detail)) = phase_for_line(line) {
             if phase == "casting" {
                 reached_casting = true;
             } else if phase == "error" {
+                // A bare "ERROR:" line gives no reason: keep the one an
+                // earlier line gave, for this event and the final one.
+                if detail.is_empty() {
+                    detail = if last_error.is_empty() {
+                        "FluxCast failed".to_owned()
+                    } else {
+                        last_error.clone()
+                    };
+                }
                 last_error = detail.clone();
             }
             emit(&json!({"type": "phase", "phase": phase, "detail": detail}));
@@ -627,7 +729,6 @@ pub fn cast(args: &CastArgs, mut stops: PipeReader) -> u8 {
     let mut lines = Lines {
         pending: Vec::new(),
         carriage: false,
-        overlong: false,
     };
     pump(&child, output, &mut stops, &mut stopper, |chunk| {
         lines.feed(chunk, &mut on_line)
@@ -686,18 +787,28 @@ mod tests {
         assert_eq!(peers[1]["source"], "wpa_cli");
         assert_eq!(peers[2]["index"], 4);
         assert!(parse_scan_output("WFD capability data detected").is_empty());
+        // Only a line break ends a line: a name with U+2028, U+2029 or
+        // U+0085 in it cannot start a peer row of its own.
+        for separator in ['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}'] {
+            let output =
+                format!("[0] 7a:2d:91:40:0b:ce TV{separator}[9] 02:11:22:33:44:55 Fake\r\n");
+            let peers = parse_scan_output(&output);
+            assert_eq!(peers.len(), 1, "{separator:?}");
+            assert_eq!(peers[0]["index"], 0);
+        }
     }
 
     #[test]
     fn phases() {
         assert_eq!(
             phase_for_line("x ERROR: a ERROR: b"),
-            Some(("error", "b".into()))
+            Some(("error", "a ERROR: b".into()))
         );
         assert_eq!(
-            phase_for_line("ERROR:  "),
-            Some(("error", "FluxCast failed".into()))
+            phase_for_line("xERROR: a ERROR: b"),
+            Some(("error", "b".into()))
         );
+        assert_eq!(phase_for_line("ERROR:  "), Some(("error", String::new())));
         assert_eq!(phase_for_line("xERROR: a"), None);
         assert_eq!(phase_for_line("Connecting to x").unwrap().0, "connecting");
     }
@@ -707,7 +818,6 @@ mod tests {
         let mut lines = Lines {
             pending: Vec::new(),
             carriage: false,
-            overlong: false,
         };
         let mut seen = Vec::new();
         let mut push = |line: &[u8]| seen.push(String::from_utf8_lossy(line).into_owned());
@@ -725,5 +835,8 @@ mod tests {
         assert_eq!(exit_status(-15), 241);
         assert_eq!(exit_status(127), 1);
         assert_eq!(exit_status(3), 3);
+        assert_eq!(scan_budget(8), Duration::from_secs(15));
+        assert_eq!(scan_budget(1), Duration::from_secs(3));
+        assert_eq!(scan_budget(30), Duration::from_secs(37));
     }
 }

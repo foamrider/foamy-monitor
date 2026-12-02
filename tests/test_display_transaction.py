@@ -13,6 +13,7 @@ bin/<arch>/foamy-monitor-helper), e.g.
   FOAMY_HELPER='["/abs/bin/aarch64/foamy-monitor-helper"]' python3 -I tests/test_display_transaction.py
 """
 
+import fcntl
 import json
 import os
 import platform
@@ -27,6 +28,37 @@ import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
 ACTIVE = ("applying", "testing", "saving", "reverting")
+
+# MonitorView's tr() shows a helper message in the user's language when the
+# message is a key of the English catalog, or when it fills one of these
+# templates (the list in MonitorView.qml `function tr`). A message renamed on
+# one side only would show in English under every other language.
+CATALOG = json.loads((PLUGIN / "i18n/en.json").read_text(encoding="utf-8"))
+TEMPLATES = (
+    "Please install %1",
+    "Could not read display settings: %1",
+    "Unsupported scale for %1",
+    "Unsupported resolution or refresh rate for %1",
+    "Cast ended (%1)",
+    "Duplicate rules for %1; remove the duplicate before saving",
+    "FluxCast exited with code %1",
+    "Could not start FluxCast: %1",
+    "Could not restore displays: %1",
+    "Could not restore GTK scale: %1",
+    "Configuration changed externally; its backup is in %1",
+)
+
+
+def translated(message):
+    """The message itself, when tr() finds a catalog entry for it."""
+    if message in CATALOG:
+        return message
+    for template in TEMPLATES:
+        head, tail = template.split("%1")
+        filled = len(message) > len(head) + len(tail) and message.startswith(head) and message.endswith(tail)
+        if template in CATALOG and filled:
+            return message
+    raise AssertionError(f"{message!r} is no key of i18n/en.json and fills no template of tr()")
 
 
 def helper():
@@ -73,10 +105,13 @@ def monitor(name="DP-1", disabled=False, **changes):
 
 
 FAKE_HYPRCTL = r"""
-import json, os, re, sys
+import json, os, re, struct, sys
 from pathlib import Path
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write('\t'.join(['hyprctl'] + sys.argv[1:]) + '\n')
+if os.environ.get('TEST_HYPRCTL_EXIT'):
+    sys.stderr.write(os.environ.get('TEST_HYPRCTL_STDERR', ''))
+    sys.exit(int(os.environ['TEST_HYPRCTL_EXIT']))
 path=Path(os.environ['TEST_DISPLAYS'])
 rows=json.loads(path.read_text())
 args=sys.argv[1:]
@@ -85,6 +120,8 @@ if args[0]=='monitors': print(rows if isinstance(rows, str) else json.dumps(rows
 elif args[0]=='configerrors': print(errors.read_text() if errors.exists() else os.environ.get('TEST_CONFIG_ERRORS', ''))
 elif args[0]=='eval' and os.environ.get('TEST_EVAL_ERROR'):
     print('error: rejected by the test compositor')
+elif args[0]=='reload' and os.environ.get('TEST_RELOAD_ERROR'):
+    sys.exit('reload refused')
 elif args[0] in ('eval','reload'):
     if args[0]=='eval': source=args[1]
     else: source=(Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').read_text()
@@ -111,7 +148,16 @@ elif args[0] in ('eval','reload'):
                 x,y=values['position'].split('x');row.update(x=int(x),y=int(y))
             for key in ('scale','transform','disabled'):
                 if key in values: row[key]=values[key]
+            # Hyprland keeps the scale as a float and prints its shortest form.
+            if 'scale' in values and os.environ.get('TEST_FLOAT_SCALE'):
+                row['scale']=float('%.8g' % struct.unpack('f', struct.pack('f', values['scale']))[0])
             if 'mirror' in values: row['mirrorOf']=values['mirror']
+    # One eval that the compositor accepts and then shows at another advertised
+    # refresh rate; the marker goes with it, so the next eval (the rollback) works.
+    wrong=Path(os.environ['TEST_CALLS'] + '.wrong')
+    if args[0]=='eval' and wrong.exists():
+        wrong.unlink()
+        for row in rows: row['refreshRate']=120.0
     tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(rows));tmp.replace(path)
     print('ok')
 else: sys.exit(1)
@@ -164,6 +210,7 @@ class Compositor:
         self.gtk_environment = self.directory / "gtk-environment.json"
         self.calls = self.directory / "calls.log"
         self.errors = self.directory / "calls.log.errors"
+        self.wrong = self.directory / "calls.log.wrong"
         self.runs = 0
         self.env = {}
         self.reset()
@@ -180,8 +227,9 @@ class Compositor:
         self.displays.write_text(json.dumps(displays if displays is not None else [monitor()]))
         self.gtk_environment.write_text(json.dumps(dict(compositor=gtk, systemd=gtk, dbus=gtk)))
         self.calls.write_text("")
-        if self.errors.exists():
-            self.errors.unlink()
+        for marker in (self.errors, self.wrong):
+            if marker.exists():
+                marker.unlink()
         self.env = {
             "PATH": str(self.bin),
             "HOME": str(self.directory / "home"),
@@ -200,6 +248,9 @@ class Compositor:
         return subprocess.run(
             helper() + [action, *args], input=text, text=True, capture_output=True, env=env, timeout=15, **popen
         )
+
+    def run_bytes(self, action, data):
+        return subprocess.run(helper() + [action], input=data, capture_output=True, env=self.env, timeout=15)
 
     def call(self, action, request=None, extra=None):
         result = self.run(action, request, extra)
@@ -308,7 +359,7 @@ class DisplayModelTests(unittest.TestCase):
                 self.assertEqual(self.gtk_status(changed)["value"], 1)
                 # The same value again is no change at all.
                 self.assertTrue(self.c.call("gtk-scale", {"value": 1})["ok"])
-                self.assertEqual(self.c.call("apply")["error"], "No unsaved changes")
+                self.assertEqual(self.c.call("apply")["error"], translated("No unsaved changes"))
 
     def test_gtk_scale_rejects_dynamic_or_shared_locals(self):
         for source in [
@@ -319,6 +370,7 @@ class DisplayModelTests(unittest.TestCase):
             OMARCHY_CONFIG.replace("local omarchy_gdk_scale = 2\n", ""),
             OMARCHY_CONFIG.replace("local omarchy_gdk_scale", "omarchy_gdk_scale"),
             OMARCHY_CONFIG + "omarchy_gdk_scale = 3\n",
+            OMARCHY_CONFIG.replace('hl.env("GDK_SCALE"', 'omarchy_gdk_scale = 3\nhl.env("GDK_SCALE"'),
             OMARCHY_CONFIG + "local omarchy_gdk_scale = 3\n",
             OMARCHY_CONFIG + "print(omarchy_gdk_scale)\n",
             "do\n" + OMARCHY_CONFIG + "end\n",
@@ -351,6 +403,10 @@ class DisplayModelTests(unittest.TestCase):
                 "GTK scale must be a whole-number string or tostring of a local whole number in monitors.lua",
             ),
             (
+                'hl.env("GDK_SCALE", "99999999999999999999999")',
+                "GTK scale must be a whole-number string or tostring of a local whole number in monitors.lua",
+            ),
+            (
                 "local tostring = custom\n" + OMARCHY_CONFIG,
                 "GTK scale requires the unmodified tostring function in monitors.lua",
             ),
@@ -360,13 +416,15 @@ class DisplayModelTests(unittest.TestCase):
             ),
         ]:
             with self.subTest(source=source):
-                self.assertEqual(self.gtk_status(source)["error"], message)
+                self.assertEqual(self.gtk_status(source)["error"], translated(message))
         for source, value in [
             ('hl.env("GDK_SCALE", "3")', 3),
             ("hl.env('GDK_SCALE', '4') -- x", 4),
             ('hl.env("GDK_SCALE", "2") hl.env("OTHER", "1")', 2),
             ('hl.env("OTHER", "2")', 1),
             ('local s = 3\nhl.env("GDK_SCALE", tostring(s))', 3),
+            # Digits belong to the name: scale2 is one Lua identifier.
+            ('local scale2 = 3\nhl.env("GDK_SCALE", tostring(scale2))', 3),
         ]:
             with self.subTest(source=source):
                 self.assertEqual(self.gtk_status(source), {"base": value, "value": value, "error": ""})
@@ -377,13 +435,10 @@ class DisplayModelTests(unittest.TestCase):
         self.assertTrue(self.c.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
         self.assertTrue(self.c.call("apply")["ok"])
         state = self.c.wait_phase("testing")["state"]
-        reply = self.c.call("gtk-scale", {"value": 2})
-        self.assertFalse(reply["ok"])
-        self.assertIn("test is already running", reply["error"])
+        running = translated("A display test is already running")
+        self.assertEqual(self.c.call("gtk-scale", {"value": 2})["error"], running)
         for action in ("patch", "discard", "apply"):
-            self.assertEqual(
-                self.c.call(action, {"id": ident, "changes": {"x": 5}})["error"], "A display test is already running"
-            )
+            self.assertEqual(self.c.call(action, {"id": ident, "changes": {"x": 5}})["error"], running)
         self.assertEqual(json.loads(self.c.gtk_environment.read_text())["systemd"], "1")
         self.assertTrue(self.c.call("revert", {"token": state["token"]})["ok"])
         self.c.wait_phase("idle")
@@ -396,18 +451,11 @@ class DisplayModelTests(unittest.TestCase):
         self.assertEqual(self.gtk_status(changed)["value"], 3)
         self.assertEqual(after(self.c, "-- no override\n", gtk=2), '-- no override\nhl.env("GDK_SCALE", "2")\n')
         self.assertEqual(after(self.c, "", gtk=2), '\nhl.env("GDK_SCALE", "2")\n')
-        for invalid in [
-            source + 'hl.env("GDK_SCALE", "1")\n',
-            'hl.env("GDK_SCALE", tostring(scale))',
-            'if docked then hl.env("GDK_SCALE", "2") end',
-        ]:
-            self.assertNotEqual(self.gtk_status(invalid)["error"], "")
-            self.assertFalse(self.c.call("gtk-scale", {"value": 1})["ok"])
         self.c.reset(source)
         for invalid in [0, 1.5, True, "2", 5, None, 2.0]:
             reply = self.c.call("gtk-scale", {"value": invalid})
-            self.assertEqual(reply["error"], "GTK scale must be 1, 2, 3, or 4", invalid)
-        self.assertEqual(self.c.call("gtk-scale", {})["error"], "GTK scale must be 1, 2, 3, or 4")
+            self.assertEqual(reply.get("error"), translated("GTK scale must be 1, 2, 3, or 4"), invalid)
+        self.assertEqual(self.c.call("gtk-scale", {})["error"], translated("GTK scale must be 1, 2, 3, or 4"))
 
     def test_gtk_scale_stages_without_touching_config_or_environment(self):
         original = 'hl.env("GDK_SCALE", "2")\n'
@@ -420,10 +468,10 @@ class DisplayModelTests(unittest.TestCase):
         self.assertEqual(sorted(set(calls)), ["hyprctl\tmonitors\tall\t-j"])
         # External changes must not silently replace a pending value.
         self.c.config.write_text('hl.env("GDK_SCALE", "3")\n')
-        self.assertEqual(self.c.call("apply")["error"], "GTK scale changed elsewhere. Discard the draft and try again")
+        self.assertEqual(
+            self.c.call("apply")["error"], translated("GTK scale changed elsewhere. Discard the draft and try again")
+        )
         self.assertEqual(self.c.call("discard")["gtkScale"]["value"], 3)
-        for value in [0, 1.5, True, "2", 5]:
-            self.assertFalse(self.c.call("gtk-scale", {"value": value})["ok"])
         self.assertNotIn("systemctl", self.c.calls.read_text())
         self.assertNotIn("dbus-update", self.c.calls.read_text())
 
@@ -434,6 +482,24 @@ class DisplayModelTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIsNone(result["gtkScale"]["base"])
         self.assertEqual(result["gtkScale"]["error"], f"[Errno 2] No such file or directory: '{self.c.config}'")
+
+    def test_non_utf8_config_is_refused_and_left_alone(self):
+        # A lossy decode would let a later Keep write U+FFFD over the user's byte.
+        self.c.reset("")
+        original = b'hl.monitor({ output = "DP-1", scale = 1 })\n-- caf\xe9\n'
+        self.c.config.write_bytes(original)
+        status = self.c.call("status")
+        self.assertTrue(status["ok"])
+        self.assertIsNone(status["gtkScale"]["base"])
+        self.assertTrue(status["gtkScale"]["error"])
+        ident = status["state"]["draft"][0]["id"]
+        self.assertTrue(self.c.call("patch", {"id": ident, "changes": {"x": 5}})["ok"])
+        reply = self.c.call("apply")
+        self.assertFalse(reply["ok"])
+        self.assertTrue(reply["error"])
+        self.assertEqual(self.c.call("status")["state"]["phase"], "idle")
+        self.assertEqual(self.c.config.read_bytes(), original)
+        self.assertNotIn("hyprctl\teval", self.c.calls.read_text())
 
     def test_status_reply_and_live_rows(self):
         rows = [
@@ -465,36 +531,34 @@ class DisplayModelTests(unittest.TestCase):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         external, panel = result["live"]
         self.assertEqual(external["id"], "desc:Test DP-1")
-        self.assertEqual(external["selector"], "desc:Test DP-1")
         self.assertEqual(external["refreshRate"], 60.0)  # snapped to the closest advertised mode
         self.assertIs(external["connected"], True)
         self.assertEqual(external["mirrorOf"], "")
         self.assertEqual((panel["width"], panel["height"], panel["refreshRate"]), (2880, 1800, 120.0))
         self.assertEqual((panel["x"], panel["y"]), (0, 0))  # disabled outputs are clamped to 0
-        self.assertEqual(
-            set(external),
-            {
-                "name",
-                "make",
-                "model",
-                "serial",
-                "scale",
-                "transform",
-                "disabled",
-                "focused",
-                "availableModes",
-                "id",
-                "selector",
-                "description",
-                "width",
-                "height",
-                "refreshRate",
-                "connected",
-                "mirrorOf",
-                "x",
-                "y",
-            },
-        )
+        # The fields MonitorService, MonitorView, Panel, IdentifyOverlay and
+        # Model.js read from a display; the helper may add others.
+        required = {
+            "name",
+            "make",
+            "model",
+            "description",
+            "id",
+            "width",
+            "height",
+            "refreshRate",
+            "scale",
+            "transform",
+            "x",
+            "y",
+            "disabled",
+            "mirrorOf",
+            "availableModes",
+            "connected",
+            "focused",
+        }
+        for display in result["live"]:
+            self.assertLessEqual(required, set(display))
         state = result["state"]
         self.assertEqual(state["phase"], "idle")
         self.assertEqual(state["draft"], result["live"])
@@ -511,6 +575,76 @@ class DisplayModelTests(unittest.TestCase):
         other = self.c.call("status", extra={"HYPRLAND_INSTANCE_SIGNATURE": "another"})["statePath"]
         self.assertNotEqual(Path(other).parent, path.parent)
 
+    def test_corrupt_state_file_is_an_error_not_a_reset(self):
+        # A silent reset during a trial would forget the running worker and
+        # the snapshot a revert needs.
+        self.c.reset("")
+        status = self.c.call("status")
+        path = Path(status["statePath"])
+        # A real draft id: after a silent reset this patch would succeed.
+        patch = {"id": status["state"]["draft"][0]["id"], "changes": {"x": 5}}
+        for content in (b'{"phase": "testing"', b"[]", b"\xff"):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                for action, request in (("status", None), ("patch", patch)):
+                    reply = self.c.call(action, request)
+                    self.assertFalse(reply["ok"], action)
+                    self.assertTrue(reply["error"], action)
+                    if content == b"[]":
+                        self.assertEqual(reply["error"], f"{path} does not hold a state object")
+                self.assertEqual(path.read_bytes(), content)
+
+    def test_runtime_directory_must_be_private_and_falls_back_when_shared(self):
+        import shutil
+
+        signature = f"shared-runtime-{os.getpid()}"
+        shared = self.c.directory / "shared-runtime"
+        shared.mkdir()
+        created = None
+        try:
+            for mode in (0o755, 0o1777):
+                shared.chmod(mode)
+                reply = self.c.call(
+                    "status",
+                    extra={"XDG_RUNTIME_DIR": str(shared), "HYPRLAND_INSTANCE_SIGNATURE": signature},
+                )
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(list(shared.iterdir()), [], f"mode {mode:o} used a shared XDG_RUNTIME_DIR")
+                state_dir = Path(reply["statePath"]).parent
+                created = state_dir
+                self.assertEqual(state_dir.parent, Path(f"/tmp/foamy-{os.geteuid()}"))
+                self.assertEqual(state_dir.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(state_dir.parent.stat().st_mode & 0o777, 0o700)
+        finally:
+            if created and created.exists():
+                shutil.rmtree(created, ignore_errors=True)
+
+        bad_rel = self.c.call("status", extra={"XDG_RUNTIME_DIR": "relative-runtime"})
+        self.assertFalse(bad_rel["ok"])
+
+        status = self.c.call("status")
+        state_dir = Path(status["statePath"]).parent
+        state_dir.chmod(0o755)
+        try:
+            widened = self.c.call("status")
+            self.assertFalse(widened["ok"])
+        finally:
+            state_dir.chmod(0o700)
+
+    def test_locked_state_file_times_out_instead_of_hanging(self):
+        import fcntl
+
+        status = self.c.call("status")
+        lock_path = Path(status["statePath"]).parent / "state.lock"
+        with lock_path.open("a+") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started = time.monotonic()
+            reply = self.c.call("status")
+            elapsed = time.monotonic() - started
+        self.assertFalse(reply["ok"])
+        self.assertIn("state.lock", reply["error"])
+        self.assertLess(elapsed, 12)
+
     def test_mirror_readback_resolves_hyprland_ids_to_connectors(self):
         rows = [monitor(id=1), monitor("eDP-1", id=0, mirrorOf="1"), monitor("HDMI-A-1", id=2, mirrorOf="none", x=1920)]
         self.c.reset("", rows)
@@ -518,12 +652,35 @@ class DisplayModelTests(unittest.TestCase):
         self.assertEqual([m["mirrorOf"] for m in actual], ["", "DP-1", ""])
 
     def test_no_displays_and_hyprctl_failures_are_errors(self):
-        self.c.reset("", [])
-        self.assertEqual(self.c.call("status")["error"], "No connected displays")
-        self.c.displays.write_text(json.dumps("not json"))
-        self.assertFalse(self.c.call("status")["ok"])
-        self.c.displays.write_text(json.dumps({"a": 1}))
-        self.assertEqual(self.c.call("status")["error"], "No connected displays")
+        self.c.reset("")
+        before = self.c.call("status")
+        no_x = {key: value for key, value in monitor().items() if key != "x"}
+        for name, displays, extra, message in [
+            ("no rows", [], None, translated("No connected displays")),
+            ("an object", {"a": 1}, None, translated("No connected displays")),
+            ("not JSON", "not json", None, None),  # the parser's wording is no contract
+            ("a row that is no object", "[1]", None, "hyprctl returned an invalid display"),
+            ("a row without x", [no_x], None, "A display entry lacks 'x'"),
+            (
+                "exit 3 with stderr",
+                [monitor()],
+                {"TEST_HYPRCTL_EXIT": "3", "TEST_HYPRCTL_STDERR": "compositor gone"},
+                "compositor gone",
+            ),
+            ("exit 3 without output", [monitor()], {"TEST_HYPRCTL_EXIT": "3"}, "hyprctl failed (3)"),
+            # Without the cap this parses as [] and reads "No connected displays".
+            ("9 MiB of output", "[" + " " * (9 << 20) + "]", None, "hyprctl printed more than 8 MiB"),
+        ]:
+            with self.subTest(name):
+                self.c.displays.write_text(json.dumps(displays))
+                reply = self.c.call("status", extra=extra)
+                self.assertFalse(reply["ok"])
+                if message is None:
+                    self.assertTrue(reply["error"])
+                else:
+                    self.assertEqual(reply["error"], message)
+        # A failed status writes nothing.
+        self.assertEqual(self.c.state_file(before)["revision"], before["state"]["revision"])
 
     def test_config_preserves_fallback_custom_fields_comments_and_environment(self):
         source = """-- hl.monitor({ output = "DP-1", scale = 9 })
@@ -689,6 +846,10 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
             ({"scale": 0.75}, "scale = 0.75,"),
             ({"x": 2000, "y": -1080}, 'position = "2000x-1080", scale = 1, transform = 0'),
             ({"transform": 3, "x": 1920}, "transform = 3"),
+            # JSON may spell a whole number as a float; the rule never does.
+            ({"x": 2000.0, "y": -1080.0}, 'position = "2000x-1080", scale = 1, transform = 0,'),
+            ({"transform": 3.0, "x": 1920.0}, 'position = "1920x0", scale = 1, transform = 3,'),
+            ({"width": 1920.0, "height": 1080.0, "refreshRate": 120}, 'mode = "1920x1080@120.00000"'),
             ({"disabled": True}, "disabled = true"),
         ]:
             with self.subTest(changes=changes):
@@ -707,9 +868,15 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
                 'hl.monitor({ output = "DP-1" })\nhl.monitor({ output = "desc:Test DP-1" })',
                 "Duplicate rules for DP-1; remove the duplicate before saving",
             ),
-            (
-                'if docked then hl.monitor({ output = "DP-1" }) end',
-                "Conditional monitor configuration must be edited in monitors.lua",
+            *(
+                (source, "Conditional monitor configuration must be edited in monitors.lua")
+                for source in (
+                    'if docked then hl.monitor({ output = "DP-1" }) end',
+                    'while docked do hl.monitor({ output = "DP-1" }) end',
+                    'for i = 1, 2 do hl.monitor({ output = "DP-1" }) end',
+                    'repeat hl.monitor({ output = "DP-1" }) until true',
+                    'local function f() hl.monitor({ output = "DP-1" }) end',
+                )
             ),
             ("hl.monitor(rule)", "Use literal hl.monitor({...}) rules in monitors.lua before saving"),
             ('x = 1; hl.monitor({ output = "DP-1" })', "Monitor rules must be standalone calls in monitors.lua"),
@@ -726,7 +893,7 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
             with self.subTest(source=source):
                 reply, config = self.c.plan(source, [monitor(), monitor("DP-2", x=3840)], [("DP-1", {"x": 100})])
                 self.assertIsNone(config)
-                self.assertEqual(reply["error"], message)
+                self.assertEqual(reply["error"], translated(message))
                 self.assertEqual(self.c.call("status")["state"]["phase"], "idle")
         # Rules for other displays, and unmatched ones, are left as they are.
         source = 'hl.monitor({ output = "DP-2", scale = 2 })\nhl.monitor({ output = "HDMI-A-1", scale = 3 })\n'
@@ -750,17 +917,20 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         self.assertFalse(state["draft"][1]["connected"])
         self.assertFalse(state["base"][1]["connected"])
         self.assertEqual(state["draft"][1]["scale"], 1.25)
-        self.assertEqual(self.c.call("patch", {"id": ident, "changes": {"x": 1}})["error"], "Display is disconnected")
-        self.assertEqual(self.c.call("apply")["error"], "Displays changed. Discard the draft and try again")
+        self.assertEqual(
+            self.c.call("patch", {"id": ident, "changes": {"x": 1}})["error"], translated("Display is disconnected")
+        )
+        self.assertEqual(self.c.call("apply")["error"], translated("Displays changed. Discard the draft and try again"))
         # Discard drops the draft and the disconnected display with it.
         discarded = self.c.call("discard")
         self.assertEqual([m["name"] for m in discarded["state"]["draft"]], ["HDMI-A-1"])
 
     def test_patch_validation(self):
         self.c.reset("", [monitor(), monitor("eDP-1", x=1920)])
-        ident = self.c.call("status")["state"]["draft"][0]["id"]
+        before = self.c.call("status")
+        ident = before["state"]["draft"][0]["id"]
         for changes, message in [
-            ({"vrr": 1}, "Unknown display setting"),
+            ({"vrr": 1}, translated("Unknown display setting")),
             ({"x": 1.5}, "Invalid display setting: x"),
             ({"x": 100000}, "Invalid display setting: x"),
             ({"x": True}, "Invalid display setting: x"),
@@ -771,12 +941,22 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
             ({"disabled": 1}, "Invalid display setting: disabled"),
             ({"mirrorOf": "x" * 256}, "Invalid display setting: mirrorOf"),
             ({"mirrorOf": 1}, "Invalid display setting: mirrorOf"),
+            # One bad field refuses the whole patch, whichever comes first: the
+            # valid x or transform next to it is not applied (checked below).
+            ({"x": 5, "transform": 8}, "Invalid display setting: transform"),
+            ({"transform": 3, "x": 1.5}, "Invalid display setting: x"),
         ]:
             with self.subTest(changes=changes):
                 self.assertEqual(self.c.call("patch", {"id": ident, "changes": changes})["error"], message)
         for request in [[], {"id": ident}, {"id": ident, "changes": []}]:
-            self.assertEqual(self.c.call("patch", request)["error"], "Invalid display change")
-        self.assertEqual(self.c.call("patch", {"id": "nope", "changes": {}})["error"], "Display is disconnected")
+            self.assertEqual(self.c.call("patch", request)["error"], translated("Invalid display change"))
+        self.assertEqual(
+            self.c.call("patch", {"id": "nope", "changes": {}})["error"], translated("Display is disconnected")
+        )
+        # No refused patch changed the draft or wrote the state file.
+        self.assertEqual(self.c.state_file(before)["revision"], before["state"]["revision"])
+        draft = self.c.call("status")["state"]["draft"][0]
+        self.assertEqual((draft["x"], draft["transform"]), (0, 0))
         reply = self.c.call("patch", {"id": ident, "changes": {"x": -99999, "refreshRate": 59.94, "transform": 7}})
         self.assertTrue(reply["ok"])
         draft = reply["state"]["draft"][0]
@@ -786,14 +966,28 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         other = self.c.call("status")["state"]["draft"][1]["id"]
         self.assertEqual(
             self.c.call("patch", {"id": other, "changes": {"disabled": True}})["error"],
-            "Keep at least one display enabled",
+            translated("Keep at least one display enabled"),
         )
         self.assertEqual(self.c.call("discard")["state"]["draft"][0]["x"], 0)
-        # Invalid JSON on standard input is an error reply.
-        for text in ("{nope\n", ""):
-            result = self.c.run("patch", stdin=text)
-            self.assertEqual(result.returncode, 1)
-            self.assertFalse(json.loads(result.stdout)["ok"])
+        # Invalid JSON or text that is not UTF-8 on standard input is an error reply.
+        for data in (b"{nope\n", b"", b"\xff\n"):
+            with self.subTest(stdin=data):
+                result = self.c.run_bytes("patch", data)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_requests_over_1_mib_are_refused(self):
+        self.c.reset("", [monitor(), monitor("eDP-1", x=1920)])
+        before = self.c.call("status")
+        ident = before["state"]["draft"][0]["id"]
+        # A valid patch padded with a key the helper ignores: only the bound refuses it.
+        request = json.dumps({"id": ident, "changes": {"x": 5}, "pad": "x" * ((1 << 20) + 1024)}) + "\n"
+        result = self.c.run("patch", stdin=request)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["error"], "The request is longer than 1 MiB")
+        state = self.c.state_file(before)
+        self.assertEqual(state["draft"][0]["x"], before["state"]["draft"][0]["x"])
+        self.assertEqual(state["revision"], before["state"]["revision"])
 
     def test_invalid_modes_scales_overlap_and_last_display_are_rejected(self):
         live = [monitor(), monitor("eDP-1", True)]
@@ -807,36 +1001,54 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
             with self.subTest(changes=changes):
                 reply, config = self.c.plan("", live, [("DP-1", changes)])
                 self.assertIsNone(config)
-                self.assertEqual(reply["error"], message)
+                self.assertEqual(reply["error"], translated(message))
+        overlap = translated("Displays overlap. Adjust their arrangement")
+        source = translated("Choose an enabled, non-mirrored source display")
         reply, _ = self.c.plan("", live, [("eDP-1", {"disabled": False})])
-        self.assertEqual(reply["error"], "Displays overlap. Adjust their arrangement")
+        self.assertEqual(reply["error"], overlap)
         reply, config = self.c.plan("", live, [("eDP-1", {"disabled": False, "x": 1920})])
         self.assertTrue(reply["ok"], reply)
         rotated = [monitor(), monitor("eDP-1", x=1080, transform=1)]
         reply, _ = self.c.plan("", rotated, [("DP-1", {"transform": 1})])
         self.assertTrue(reply["ok"], reply)
         reply, _ = self.c.plan("", rotated, [("DP-1", {"x": 1000})])
-        self.assertEqual(reply["error"], "Displays overlap. Adjust their arrangement")
+        self.assertEqual(reply["error"], overlap)
         reply, _ = self.c.plan("", [monitor(), monitor("eDP-1", x=1920)], [("eDP-1", {"mirrorOf": "HDMI-A-9"})])
-        self.assertEqual(reply["error"], "Choose an enabled, non-mirrored source display")
+        self.assertEqual(reply["error"], source)
         reply, _ = self.c.plan("", [monitor(), monitor("eDP-1", x=1920)], [("eDP-1", {"mirrorOf": "eDP-1"})])
-        self.assertEqual(reply["error"], "Choose an enabled, non-mirrored source display")
+        self.assertEqual(reply["error"], source)
         reply, _ = self.c.plan("", [monitor(), monitor("eDP-1", x=1920)], [("eDP-1", {"mirrorOf": "DP-1"})])
         self.assertTrue(reply["ok"], reply)
         self.c.reset("")
-        self.assertEqual(self.c.call("apply")["error"], "No unsaved changes")
+        self.assertEqual(self.c.call("apply")["error"], translated("No unsaved changes"))
+
+    def test_a_four_thirds_scale_as_hyprland_reports_it_can_be_applied(self):
+        # Hyprland prints a display's scale in its shortest float form
+        # (1.3333334 for 4/3), not rounded to 1.33: a display that runs at 4/3
+        # does not make its own or another display's change look fractional.
+        live = [
+            monitor(width=2560, height=1440, scale=1.3333334, availableModes=["2560x1440@60.00Hz"]),
+            monitor("eDP-1", x=1920),
+        ]
+        for patches in ([("eDP-1", {"y": 10})], [("DP-1", {"y": 1080})]):
+            with self.subTest(patches=patches):
+                reply, config = self.c.plan("", live, patches)
+                self.assertTrue(reply["ok"], reply)
+                self.assertIsNotNone(config)
 
     def test_apply_preconditions(self):
         self.c.reset("")
         ident = self.c.call("status")["state"]["draft"][0]["id"]
         self.c.call("patch", {"id": ident, "changes": {"x": 5}})
         reply = self.c.call("apply", extra={"TEST_CONFIG_ERRORS": "config error at line 3"})
-        self.assertEqual(reply["error"], "Fix Hyprland configuration errors before saving")
+        self.assertEqual(reply["error"], translated("Fix Hyprland configuration errors before saving"))
         target = self.c.directory / "dotfiles-monitors.lua"
         target.write_text("")
         self.c.config.unlink()
         self.c.config.symlink_to(target)
-        self.assertEqual(self.c.call("apply")["error"], "monitors.lua must be a machine-local file outside Stow")
+        self.assertEqual(
+            self.c.call("apply")["error"], translated("monitors.lua must be a machine-local file outside Stow")
+        )
         # A symlinked monitors.lua is still read for its GTK scale.
         self.assertEqual(self.c.call("status")["gtkScale"], {"base": 1, "value": 1, "error": ""})
         self.c.config.unlink()
@@ -850,13 +1062,14 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         self.assertEqual((state["draft"][0]["x"], state["base"][0]["x"]), (5, 0))
         self.assertEqual(state["draft"][0]["scale"], 2.0)
         self.assertEqual(
-            self.c.call("apply")["error"], "Display settings changed elsewhere. Discard the draft and try again"
+            self.c.call("apply")["error"],
+            translated("Display settings changed elsewhere. Discard the draft and try again"),
         )
 
     def test_keep_and_revert_need_the_running_trial(self):
         self.c.reset("")
         for action in ("keep", "revert"):
-            self.assertEqual(self.c.call(action, {"token": ""})["error"], "This display test has ended")
+            self.assertEqual(self.c.call(action, {"token": ""})["error"], translated("This display test has ended"))
 
     def test_usage_errors(self):
         self.c.reset("")
@@ -864,6 +1077,8 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
             result = self.c.run(action, args=args)
             self.assertEqual(result.returncode, 2, (action, args))
             self.assertTrue(result.stderr)
+            # The service parses standard output as the reply.
+            self.assertEqual(result.stdout, "", (action, args))
 
     def test_worker_with_a_stale_token_leaves_the_state_alone(self):
         self.c.reset("")
@@ -882,7 +1097,7 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         rows = json.loads(self.c.displays.read_text())
         self.c.displays.write_text(json.dumps([r for r in rows if r["name"] == "eDP-1"]))
         state = self.c.wait_phase("idle")["state"]
-        self.assertEqual(state["error"], "A display was disconnected during the test")
+        self.assertEqual(state["error"], translated("A display was disconnected during the test"))
         restored = json.loads(self.c.displays.read_text())
         self.assertEqual(len(restored), 1)
         self.assertEqual(restored[0]["name"], "eDP-1")
@@ -945,6 +1160,61 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertIs(saved["monitorChanges"], True)
         return self.wait_phase("testing")
 
+    def test_refused_or_unconfirmed_settings_end_the_trial(self):
+        # The compositor refuses the rules, or accepts them and then shows
+        # other values: the trial ends with the reason (after the verify wait
+        # when the values differ), the displays are rolled back, and nothing
+        # is saved. The compositor's own answer leads the error of a refusal;
+        # the rollback may add to it.
+        for name, extra, expected, exact in [
+            ("refused", {"TEST_EVAL_ERROR": "1"}, "error: rejected by the test compositor", False),
+            ("shown wrong", None, translated("The display did not accept these settings"), True),
+        ]:
+            with self.subTest(name):
+                self.c.reset(self.original)
+                if extra is None:
+                    self.c.wrong.touch()
+                ident = self.call("status")["state"]["draft"][0]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+                self.assertTrue(self.call("apply", extra=extra)["ok"])
+                error = self.wait_phase("idle")["state"]["error"]
+                if exact:
+                    self.assertEqual(error, expected)
+                else:
+                    self.assertTrue(error.startswith(expected), error)
+                # The trial's scale 1.25 and the wrong 120 Hz are gone again.
+                live = json.loads(self.displays.read_text())[0]
+                self.assertEqual((live["scale"], live["refreshRate"]), (1, 60.0))
+                self.assertEqual(self.config.read_text(), self.original)
+                self.assertNotIn("hyprctl\treload", self.c.calls.read_text())
+
+    def test_a_refused_trial_sends_its_reason_and_the_revert_problem_apart(self):
+        # The compositor refuses the trial's rules and then the rollback's.
+        # The error keeps its one text. The reason (the compositor's answer,
+        # shown as it is) and the problem of the revert also come apart, so
+        # the panel shows the problem in the user's language.
+        ident = self.call("status")["state"]["draft"][0]["id"]
+        self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+        self.assertTrue(self.call("apply", extra={"TEST_EVAL_ERROR": "1"})["ok"])
+        state = self.wait_phase("idle")["state"]
+        refused = "error: rejected by the test compositor"
+        problem = translated(f"Could not restore displays: {refused}")
+        self.assertEqual((state["errorReason"], state["errorProblems"]), (refused, [problem]))
+        self.assertEqual(state["error"], f"{refused} {problem}")
+
+    def test_a_four_thirds_scale_is_confirmed_by_hyprland_readback(self):
+        # The trial sets 4/3 and Hyprland shows it as 1.3333334: that counts
+        # as the value set, so the test starts instead of being rolled back.
+        self.c.reset(self.original, [monitor(width=2560, height=1440, availableModes=["2560x1440@60.00Hz"])])
+        ident = self.call("status")["state"]["draft"][0]["id"]
+        self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 4 / 3}})["ok"])
+        self.assertTrue(self.call("apply", extra={"TEST_FLOAT_SCALE": "1"})["ok"])
+        state = self.wait_phase("testing")["state"]
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1.3333334)
+        self.call("revert", {"token": state["token"]})
+        self.assertEqual(self.wait_phase("idle")["state"]["error"], "")
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
+
     def test_detached_timeout_restores_live_state_without_writing_config(self):
         state = self.start()["state"]
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1.25)
@@ -960,6 +1230,36 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
         self.assertEqual(self.config.read_text(), self.original)
         self.assertEqual(json.loads(self.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+
+    def assert_worker_restores_without_status(self, timeout=7):
+        # A status call can run recovery itself. Observe only the fake hardware.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                scale = json.loads(self.displays.read_text())[0]["scale"]
+                gtk = json.loads(self.gtk_environment.read_text())
+            except json.JSONDecodeError:
+                continue  # The compositor double is writing its reply.
+            if scale == 1 and gtk == dict.fromkeys(("compositor", "systemd", "dbus"), "1"):
+                return
+            time.sleep(0.05)
+        self.fail("the detached worker left the trial display or GTK scale applied")
+
+    def test_worker_restores_while_state_lock_is_held(self):
+        result = self.start()
+        with Path(result["statePath"]).with_name("state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_worker_restores_without_status(max(0, result["state"]["deadline"] - time.time()) + 7)
+
+    def test_worker_restores_when_trial_state_becomes_unreadable(self):
+        result = self.start()
+        Path(result["statePath"]).write_text("{broken")
+        self.assert_worker_restores_without_status()
+
+    def test_worker_restores_when_reverting_phase_cannot_be_written(self):
+        result = self.start()
+        self.edit_state(result, revision="broken", decision="revert")
+        self.assert_worker_restores_without_status()
 
     def test_worker_is_detached_in_its_own_session(self):
         ident = self.call("status")["state"]["draft"][0]["id"]
@@ -1022,7 +1322,7 @@ class WorkerIntegrationTests(unittest.TestCase):
     # crash) left the trial active for good: the displays stayed on the trial
     # settings and every edit answered "A display test is already running".
     # The next command now finds the worker gone and runs the revert itself.
-    RECOVERED = "The display test stopped unexpectedly. The previous settings were restored."
+    RECOVERED = translated("The display test stopped unexpectedly. The previous settings were restored.")
 
     def kill_worker(self, pid):
         os.kill(pid, signal.SIGKILL)
@@ -1048,6 +1348,8 @@ class WorkerIntegrationTests(unittest.TestCase):
         result = self.call("status")
         self.assertEqual(result["state"]["phase"], "idle")
         self.assertEqual(result["state"]["error"], self.RECOVERED)
+        # The same text as the reason, with no problems after it.
+        self.assertEqual((result["state"]["errorReason"], result["state"]["errorProblems"]), (self.RECOVERED, []))
         self.assertEqual(result["state"]["deadline"], 0)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
         self.assertEqual(result["live"][0]["scale"], 1)
@@ -1060,7 +1362,28 @@ class WorkerIntegrationTests(unittest.TestCase):
         patched = self.call("patch", {"id": ident, "changes": {"scale": 1.5}})
         self.assertTrue(patched["ok"], patched)
         self.assertEqual(patched["state"]["error"], "")
+        # The parts go with the text they make up.
+        self.assertNotIn("errorReason", patched["state"])
+        self.assertNotIn("errorProblems", patched["state"])
         self.assertEqual(self.c.calls.read_text().count("hyprctl\treload"), 0)
+
+    def test_a_failed_recovery_sends_the_reason_and_each_problem_apart(self):
+        # The compositor refuses the recovery's rollback and its GTK scale.
+        # The error keeps its one text. The reason and each problem of the
+        # revert also come apart, so the panel shows each known one in the
+        # user's language and the compositor's answer in them as it is.
+        result = self.start()
+        self.kill_worker(result["state"]["workerPid"])
+        state = self.call("status", extra={"TEST_EVAL_ERROR": "1"})["state"]
+        self.assertEqual(state["phase"], "idle")
+        refused = "error: rejected by the test compositor"
+        reason = translated("The display test stopped unexpectedly.")
+        problems = [
+            translated(f"Could not restore displays: {refused}"),
+            translated(f"Could not restore GTK scale: {refused}"),
+        ]
+        self.assertEqual((state["errorReason"], state["errorProblems"]), (reason, problems))
+        self.assertEqual(state["error"], " ".join([reason, *problems]))
 
     def test_worker_killed_while_saving_restores_monitors_lua(self):
         result = self.start()
@@ -1166,6 +1489,18 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
         self.assertEqual(result["gtkScale"]["value"], 1)
 
+    def test_failed_reload_after_keep_restores_live_monitor_and_gtk_scales(self):
+        self.c.env["TEST_RELOAD_ERROR"] = "1"
+        self.start()
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1.25)
+        self.assertTrue(self.call("keep", {"token": self.token})["ok"])
+        state = self.wait_phase("idle")["state"]
+        self.assertEqual(self.config.read_text(), self.original)
+        self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
+        self.assertEqual(json.loads(self.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+        self.assertEqual(state["errorReason"], "reload refused")
+        self.assertEqual(state["errorProblems"], [translated("Could not restore displays: reload refused")])
+
     def test_gtk_only_keep_and_discard_preserve_monitor_rules(self):
         displays = self.displays.read_text()
         self.call("gtk-scale", {"value": 2})
@@ -1242,7 +1577,7 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.config.write_text(changed)
         self.call("keep", {"token": self.token})
         result = self.wait_phase("idle")
-        self.assertEqual(result["state"]["error"], "monitors.lua changed during the test; try again")
+        self.assertEqual(result["state"]["error"], translated("monitors.lua changed during the test; try again"))
         self.assertEqual(self.config.read_text(), changed)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
 

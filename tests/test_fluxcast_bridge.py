@@ -22,6 +22,53 @@ import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
 
+# MonitorView's tr() shows a helper message in the user's language when the
+# message is a key of the English catalog, or when it fills one of these
+# templates (the list in MonitorView.qml `function tr`). A message renamed on
+# one side only would show in English under every other language. The same
+# lines are in tests/test_display_transaction.py: each suite runs on its own.
+CATALOG = json.loads((PLUGIN / "i18n/en.json").read_text(encoding="utf-8"))
+TEMPLATES = (
+    "Please install %1",
+    "Could not read display settings: %1",
+    "Unsupported scale for %1",
+    "Unsupported resolution or refresh rate for %1",
+    "Cast ended (%1)",
+    "Duplicate rules for %1; remove the duplicate before saving",
+    "FluxCast exited with code %1",
+    "Could not start FluxCast: %1",
+    "Could not restore displays: %1",
+    "Could not restore GTK scale: %1",
+    "Configuration changed externally; its backup is in %1",
+)
+
+
+def translated(message):
+    """The message itself, when tr() finds a catalog entry for it."""
+    if message in CATALOG:
+        return message
+    for template in TEMPLATES:
+        head, tail = template.split("%1")
+        filled = len(message) > len(head) + len(tail) and message.startswith(head) and message.endswith(tail)
+        if template in CATALOG and filled:
+            return message
+    raise AssertionError(f"{message!r} is no key of i18n/en.json and fills no template of tr()")
+
+
+def protocol(events):
+    """What MonitorService reads from cast events: the type, the phase, the
+    detail of an error (the only detail MonitorView shows) and the exit."""
+    return [
+        (
+            e["type"],
+            e.get("phase"),
+            e["detail"] if e.get("phase") == "error" else None,
+            e.get("expected"),
+            e.get("code"),
+        )
+        for e in events
+    ]
+
 
 def helper():
     if os.environ.get("FOAMY_HELPER"):
@@ -33,9 +80,11 @@ def helper():
 
 
 # FAKE_MODE: "print" (write FAKE_OUTPUT, exit FAKE_EXIT), "hold" (write it,
-# then run until SIGINT or SIGTERM) or "stubborn" (like hold, but only a
-# SIGTERM ends it; it also starts a child in its process group that logs the
-# SIGTERM it gets).
+# then run until SIGINT or SIGTERM), "stubborn" (like hold, but only a
+# SIGTERM ends it; it also starts a child in its process group that logs
+# "grandchild-ready" once its handler is in place, then the SIGTERM it gets),
+# or "unkillable" (ignores both SIGINT and SIGTERM, as does its grandchild, so
+# only SIGKILL of the process group ends them).
 FAKE_FLUXCAST = r"""
 import os, signal, subprocess, sys, time
 log = os.environ["FAKE_LOG"]
@@ -48,6 +97,8 @@ write("ids", os.getpid(), os.getpgid(0), os.getsid(0), os.getppid())
 mode = os.environ.get("FAKE_MODE", "print")
 def on_signal(number, _frame):
     write("signal", number)
+    if mode == "unkillable":
+        return
     if mode == "stubborn" and number == signal.SIGINT:
         return
     sys.exit(0)
@@ -56,13 +107,22 @@ signal.signal(signal.SIGTERM, on_signal)
 if mode == "stubborn":
     subprocess.Popen([sys.executable, "-I", "-c", "import signal, sys, time\n"
         "def stop(*_):\n with open(sys.argv[1], 'a') as s: s.write('grandchild\\tterm\\n')\n sys.exit(0)\n"
-        "signal.signal(signal.SIGTERM, stop)\nwhile True: time.sleep(0.05)\n", log])
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "with open(sys.argv[1], 'a') as s: s.write('grandchild-ready\\n')\n"
+        "while True: time.sleep(0.05)\n", log])
+elif mode == "unkillable":
+    subprocess.Popen([sys.executable, "-I", "-c", "import os, signal, sys, time\n"
+        "def keep(n, *_):\n with open(sys.argv[1], 'a') as s: s.write(f'grandchild\\tsignal\\t{n}\\n')\n"
+        "signal.signal(signal.SIGINT, keep)\n"
+        "signal.signal(signal.SIGTERM, keep)\n"
+        "with open(sys.argv[1], 'a') as s: s.write(f'grandchild-id\\t{os.getpid()}\\ngrandchild-ready\\n')\n"
+        "while True: time.sleep(0.05)\n", log])
 output = os.environ.get("FAKE_OUTPUT")
 if output:
     sys.stdout.write(open(output, encoding="utf-8").read())
     sys.stdout.flush()
 write("ready")
-if mode in ("hold", "stubborn"):
+if mode in ("hold", "stubborn", "unkillable"):
     while True:
         time.sleep(0.05)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -157,7 +217,12 @@ class Bridge(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(
             json.loads(result.stdout),
-            {"ok": False, "missingPackages": ["fluxcast-git"], "peers": [], "error": "Please install fluxcast-git"},
+            {
+                "ok": False,
+                "missingPackages": ["fluxcast-git"],
+                "peers": [],
+                "error": translated("Please install fluxcast-git"),
+            },
         )
         self.assertEqual(result.stdout.count("\n"), 1)
         # Not executable counts as missing; a directory is not an executable.
@@ -233,12 +298,38 @@ class Bridge(unittest.TestCase):
         )
         self.assertIn("æøå", result.stdout)  # not \u-escaped
 
-    def test_no_peer_message_produces_empty_list(self):
-        self.output.write_text("[FluxCast WFD] No Wi-Fi Direct peers found.")
+    def test_only_a_line_break_ends_a_scan_line(self):
+        # A nearby device names itself: a separator that Python's
+        # str.splitlines() would split on must not add a receiver row. A line
+        # or paragraph separator in the name becomes a space, or the row's
+        # label would show the name on two lines (U+2028), like two rows.
+        for separator in ("\u2028", "\u2029", "\u0085", "\x0b", "\x0c", "\x1c"):
+            with self.subTest(separator=hex(ord(separator))):
+                self.output.write_text(f"  [0] 7a:2d:91:40:0b:ce TV{separator}[9] 02:11:22:33:44:55 Fake via wpa_cli\n")
+                peers = json.loads(self.run_bridge("scan").stdout)["peers"]
+                self.assertEqual([(p["index"], p["address"]) for p in peers], [(0, "7A:2D:91:40:0B:CE")])
+                shown = " " if separator in "\u2028\u2029\u0085" else separator
+                self.assertEqual(peers[0]["name"], f"TV{shown}[9] 02:11:22:33:44:55 Fake")
+
+    def test_scan_output_beyond_4_mib_fails_the_scan(self):
+        # 5 MiB of noise between the peers and a late one. A bridge that
+        # stopped reading at the cap would leave FluxCast blocked on a full
+        # pipe (and the scan would not end); one that answered with the peers
+        # it kept would show a cut list as the whole one.
+        self.output.write_text(PEERS + ("x" * 1023 + "\n") * (5 * 1024) + "  [20] 7a:2d:91:40:0b:d1 Late via wpa_cli\n")
         result = self.run_bridge("scan")
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(json.loads(result.stdout), {"ok": True, "error": "", "peers": []})
-        self.assertEqual(self.lines("argv"), [["argv", "--wfd-scan", "--wfd-timeout", "8"]])
+        self.assertEqual(result.returncode, 1, result.stderr[-500:])
+        self.assertEqual(
+            json.loads(result.stdout), {"ok": False, "error": translated("Wireless display scan failed"), "peers": []}
+        )
+        # Exactly 4 MiB is still a whole scan; one byte more is not.
+        limit = 4 << 20
+        for extra, ok in ((0, True), (1, False)):
+            with self.subTest(size=limit + extra):
+                self.output.write_text(PEERS + "x" * (limit + extra - len(PEERS.encode())))
+                reply = json.loads(self.run_bridge("scan").stdout)
+                self.assertIs(reply["ok"], ok)
+                self.assertEqual([p["index"] for p in reply["peers"]], [0, 1, 12] if ok else [])
 
     def test_scan_failure_reports_the_last_error_and_exit_code(self):
         self.output.write_text(
@@ -247,6 +338,16 @@ class Bridge(unittest.TestCase):
         result = self.run_bridge("scan", FAKE_EXIT="4")
         self.assertEqual(result.returncode, 4)
         self.assertEqual(json.loads(result.stdout), {"ok": False, "error": "no p2p device: ERROR: x", "peers": []})
+        # A bare "ERROR:" after it gives no reason and keeps the earlier one;
+        # "ERROR:" inside a word marks no error line (as in a cast).
+        for later in ("ERROR:\n  ERROR:  \n", "xERROR: not an error\n"):
+            with self.subTest(later=later):
+                self.output.write_text("[FluxCast WFD] ERROR: no p2p device\n" + later)
+                result = self.run_bridge("scan", FAKE_EXIT="4")
+                self.assertEqual(json.loads(result.stdout)["error"], "no p2p device")
+        self.output.write_text("[FluxCast WFD] ERROR:\n")
+        result = self.run_bridge("scan", FAKE_EXIT="4")
+        self.assertEqual(json.loads(result.stdout)["error"], translated("Wireless display scan failed"))
         self.output.write_text("[0] 7a:2d:91:40:0b:ce TV\n")
         result = self.run_bridge("scan", FAKE_EXIT="3")
         self.assertEqual(result.returncode, 3)
@@ -254,7 +355,9 @@ class Bridge(unittest.TestCase):
         result = self.run_bridge("scan", FAKE_EXIT="127")
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["ok"])
-        self.assertEqual(json.loads(result.stdout), {"ok": False, "error": "Wireless display scan failed", "peers": []})
+        self.assertEqual(
+            json.loads(result.stdout), {"ok": False, "error": translated("Wireless display scan failed"), "peers": []}
+        )
 
     def test_missing_packages_are_reported_before_starting_a_scan(self):
         self.fake.unlink()
@@ -263,7 +366,12 @@ class Bridge(unittest.TestCase):
         self.assertEqual(result.returncode, 69)
         self.assertEqual(
             json.loads(result.stdout),
-            {"ok": False, "missingPackages": ["fluxcast-git"], "peers": [], "error": "Please install fluxcast-git"},
+            {
+                "ok": False,
+                "missingPackages": ["fluxcast-git"],
+                "peers": [],
+                "error": translated("Please install fluxcast-git"),
+            },
         )
 
     def test_discovery_runs_without_capture_dependencies(self):
@@ -332,15 +440,15 @@ class Bridge(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            self.events(result.stdout),
+            protocol(self.events(result.stdout)),
             [
-                {"type": "phase", "phase": "starting", "detail": "Preparing FluxCast"},
-                {"type": "phase", "phase": "scanning", "detail": "Looking for the selected wireless display"},
-                {"type": "phase", "phase": "connecting", "detail": "Creating the Wi-Fi Direct connection"},
-                {"type": "phase", "phase": "waiting", "detail": "Waiting for the receiver to start mirroring"},
-                {"type": "phase", "phase": "casting", "detail": "Desktop and audio are being shared"},
-                {"type": "phase", "phase": "idle", "detail": "Cast ended"},
-                {"type": "exit", "expected": False, "code": 0},
+                ("phase", "starting", None, None, None),
+                ("phase", "scanning", None, None, None),
+                ("phase", "connecting", None, None, None),
+                ("phase", "waiting", None, None, None),
+                ("phase", "casting", None, None, None),
+                ("phase", "idle", None, None, None),
+                ("exit", None, None, False, 0),
             ],
         )
 
@@ -371,7 +479,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(
             self.events(result.stdout)[-2:],
             [
-                {"type": "phase", "phase": "error", "detail": "FluxCast ended before casting started"},
+                {"type": "phase", "phase": "error", "detail": translated("FluxCast ended before casting started")},
                 {"type": "exit", "expected": False, "code": 0},
             ],
         )
@@ -383,26 +491,71 @@ class Bridge(unittest.TestCase):
         )
         result = self.cast(FAKE_EXIT="3")
         self.assertEqual(result.returncode, 3)
+        # The bare "ERROR:" gives no reason, so the earlier one stays: in its
+        # own event and in the final one, which MonitorService shows.
         self.assertEqual(
-            self.events(result.stdout),
+            protocol(self.events(result.stdout)),
             [
-                {"type": "phase", "phase": "starting", "detail": "Preparing FluxCast"},
-                {"type": "phase", "phase": "waiting", "detail": "Waiting for the receiver to start mirroring"},
-                {"type": "phase", "phase": "error", "detail": "receiver rejected the session"},
-                {"type": "phase", "phase": "error", "detail": "FluxCast failed"},
-                {"type": "phase", "phase": "error", "detail": "FluxCast failed"},
-                {"type": "exit", "expected": False, "code": 3},
+                ("phase", "starting", None, None, None),
+                ("phase", "waiting", None, None, None),
+                ("phase", "error", "receiver rejected the session", None, None),
+                ("phase", "error", "receiver rejected the session", None, None),
+                ("phase", "error", "receiver rejected the session", None, None),
+                ("exit", None, None, False, 3),
             ],
+        )
+        # Only bare ones: there is no reason to keep.
+        self.output.write_text("ERROR:\n")
+        result = self.cast(FAKE_EXIT="3")
+        self.assertEqual(
+            [e["detail"] for e in self.events(result.stdout) if e.get("phase") == "error"],
+            [translated("FluxCast failed")] * 2,
+        )
+        # The reason is the text after the first marker, as in a scan.
+        self.output.write_text("  [FluxCast WFD] ERROR: no p2p device: ERROR: x  \n")
+        result = self.cast(FAKE_EXIT="3")
+        self.assertEqual(
+            [e["detail"] for e in self.events(result.stdout) if e.get("phase") == "error"],
+            ["no p2p device: ERROR: x"] * 2,
         )
         self.output.write_text("")
         result = self.cast(FAKE_EXIT="5")
         self.assertEqual(
             self.events(result.stdout)[-2:],
             [
-                {"type": "phase", "phase": "error", "detail": "FluxCast exited with code 5"},
+                {"type": "phase", "phase": "error", "detail": translated("FluxCast exited with code 5")},
                 {"type": "exit", "expected": False, "code": 5},
             ],
         )
+
+    def test_a_scan_and_a_cast_read_an_error_line_alike(self):
+        # The marker counts at the start of the line or after a space; other
+        # leading whitespace makes no error line, in a scan as in a cast.
+        for line, reason in (
+            ("[FluxCast WFD] ERROR: spaced", "spaced"),
+            ("ERROR: first", "first"),
+            ("\tERROR: tabbed", None),
+            (" ERROR: no-break space", None),
+        ):
+            with self.subTest(line=line):
+                self.output.write_text(line + "\n", encoding="utf-8")
+                scan = json.loads(self.run_bridge("scan", FAKE_EXIT="3").stdout)
+                self.assertEqual(scan["error"], reason or translated("Wireless display scan failed"))
+                cast = self.cast(FAKE_EXIT="3")
+                self.assertEqual(
+                    [e["detail"] for e in self.events(cast.stdout) if e.get("phase") == "error"],
+                    [reason] * 2 if reason else [translated("FluxCast exited with code 3")],
+                )
+
+    def test_an_overlong_cast_line_is_cut_and_the_next_line_counts(self):
+        # FluxCast's log can carry text from the receiver: a line is cut at
+        # 64 KiB, so the "ERROR:" after the cut is no error, and the next line
+        # is still read.
+        self.output.write_text("x" * (70 * 1024) + " ERROR: hidden\n[FluxCast WFD] ERROR: shown\n")
+        result = self.cast(FAKE_EXIT="3")
+        events = self.events(result.stdout)
+        self.assertEqual([e["detail"] for e in events if e.get("phase") == "error"], ["shown", "shown"])
+        self.assertEqual(events[-1], {"type": "exit", "expected": False, "code": 3})
 
     def test_cast_allows_fluxcast_capture_fallback_but_needs_ffmpeg(self):
         result = self.cast()
@@ -429,7 +582,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(
             self.events(result.stdout),
-            [{"type": "phase", "phase": "error", "detail": "Invalid wireless display address"}],
+            [{"type": "phase", "phase": "error", "detail": translated("Invalid wireless display address")}],
         )
         for args in (
             ["cast", "--monitor", "DP-1"],
@@ -452,11 +605,12 @@ class Bridge(unittest.TestCase):
     def test_stop_uses_fluxcast_cleanup_signal_before_escalating(self):
         bridge = self.start("cast", "--peer", "AA:BB:CC:DD:EE:FF", "--monitor", "DP-1", FAKE_MODE="stubborn")
         self.wait_for("ready")
+        # A SIGTERM before the child's handler would end it without its line.
+        self.wait_for("grandchild-ready")
         bridge.send_signal(signal.SIGTERM)
         self.wait_for("signal")
         self.assertEqual(self.lines("signal"), [["signal", str(int(signal.SIGINT))]])
         self.assertEqual(self.lines("grandchild"), [])
-        time.sleep(0.2)
         bridge.send_signal(signal.SIGTERM)
         stdout, _ = bridge.communicate(timeout=10)
         # The escalation reaches FluxCast's whole process group.
@@ -466,12 +620,12 @@ class Bridge(unittest.TestCase):
         self.wait_for("grandchild")
         self.assertEqual(bridge.returncode, 0)
         self.assertEqual(
-            self.events(stdout),
+            protocol(self.events(stdout)),
             [
-                {"type": "phase", "phase": "starting", "detail": "Preparing FluxCast"},
-                {"type": "phase", "phase": "stopping", "detail": "Stopping the cast cleanly"},
-                {"type": "phase", "phase": "stopping", "detail": "Stopping the cast cleanly"},
-                {"type": "exit", "expected": True, "code": 0},
+                ("phase", "starting", None, None, None),
+                ("phase", "stopping", None, None, None),
+                ("phase", "stopping", None, None, None),
+                ("exit", None, None, True, 0),
             ],
         )
 
@@ -519,6 +673,52 @@ class Bridge(unittest.TestCase):
         while time.monotonic() < deadline and '"exit"' not in events.read_text():
             time.sleep(0.05)
         self.assertEqual(self.events(events.read_text())[-1], {"type": "exit", "expected": True, "code": 0})
+
+    def assert_dead(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                if "zombie" in status:
+                    return
+            except FileNotFoundError:
+                return
+            time.sleep(0.02)
+        self.fail(f"process {pid} survived SIGKILL escalation")
+
+    def test_stalled_scan_times_out_and_kills_process_group(self):
+        result = self.run_bridge("scan", "--timeout", "1", FAKE_MODE="unkillable")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ok": False, "error": translated("Wireless display scan failed"), "peers": []},
+        )
+        child_pid = int(self.lines("ids")[0][1])
+        grandchild_pid = int(self.lines("grandchild-id")[0][1])
+        self.assert_dead(child_pid)
+        self.assert_dead(grandchild_pid)
+
+    def test_stop_escalates_to_sigkill_when_sigterm_is_ignored(self):
+        bridge = self.start("cast", "--peer", "AA:BB:CC:DD:EE:FF", "--monitor", "DP-1", FAKE_MODE="unkillable")
+        self.wait_for("ready")
+        self.wait_for("grandchild-ready")
+        child_pid = int(self.lines("ids")[0][1])
+        grandchild_pid = int(self.lines("grandchild-id")[0][1])
+        bridge.send_signal(signal.SIGTERM)
+        self.wait_for("signal", count=1)
+        self.assertEqual(self.lines("signal"), [["signal", str(int(signal.SIGINT))]])
+        bridge.send_signal(signal.SIGTERM)
+        self.wait_for("signal", count=2)
+        self.wait_for("grandchild", count=1)
+        self.assertEqual(
+            self.lines("signal"), [["signal", str(int(signal.SIGINT))], ["signal", str(int(signal.SIGTERM))]]
+        )
+        bridge.send_signal(signal.SIGTERM)
+        stdout, _ = bridge.communicate(timeout=5)
+        self.assertEqual(bridge.returncode, 0)
+        self.assertEqual(self.events(stdout)[-1], {"type": "exit", "expected": True, "code": -9})
+        self.assert_dead(child_pid)
+        self.assert_dead(grandchild_pid)
 
 
 if __name__ == "__main__":

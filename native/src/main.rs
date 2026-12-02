@@ -21,16 +21,19 @@
 //! "Displays overlap. Adjust their arrangement", …).
 //!
 //! - State: `$XDG_RUNTIME_DIR/foamy-monitor-<first 16 hex of
-//!   sha256($HYPRLAND_INSTANCE_SIGNATURE or "default")>/` (fallback
-//!   `/tmp/foamy-<uid>`), mode 0700: `state.json` (0600, atomic rename;
+//!   sha256($HYPRLAND_INSTANCE_SIGNATURE or "default")>/` when
+//!   `$XDG_RUNTIME_DIR` is a private user directory, else
+//!   `/tmp/foamy-<euid>/foamy-monitor-<hash>/`, mode 0700: `state.json` (0600, atomic rename;
 //!   `phase` idle|applying|testing|saving|reverting, `base`, `draft`,
-//!   `error`, `revision` +1 per write, `gtkScale`, and during a trial
-//!   `token`, `decision`, `deadline` (epoch seconds), `snapshot`,
-//!   `configBefore`, `configAfter`, `monitorChanges`,
-//!   `gtkEnvironmentBefore`, `workerPid`; the first four of those trial
-//!   fields are not shown in replies), `monitors.lua.backup` (0600, written
-//!   before Keep saves), and the `flock` files `state.lock` (every action
-//!   and worker step) and `trial.lock` (the worker).
+//!   `error` (after a reverted trial also in parts, `errorReason` and
+//!   `errorProblems`: see below), `revision` +1 per write, `gtkScale`, and
+//!   during a trial `token`, `decision`, `deadline` (epoch seconds),
+//!   `snapshot`, `configBefore`, `configAfter`, `monitorChanges`,
+//!   `gtkEnvironmentBefore`, `workerPid`; of those, `snapshot`,
+//!   `configBefore`, `configAfter` and `gtkEnvironmentBefore` are not shown
+//!   in replies), `monitors.lua.backup` (0600, written before Keep saves),
+//!   and the `flock` files `state.lock` (every action and worker step) and
+//!   `trial.lock` (the worker), each acquired within a 5 s deadline.
 //! - Displays: `hyprctl monitors all -j` (each tool run has a 5 s deadline,
 //!   output capped at 8 MiB; a nonzero exit is an error with its stripped
 //!   stderr, else stdout, else "<tool> failed (<code>)"). Entries get
@@ -40,8 +43,8 @@
 //!   draft edits; a disconnected display with edits stays with
 //!   `connected:false`.
 //! - `patch` edits width, height, refreshRate, scale, transform (0..=7), x,
-//!   y (whole numbers, |v| < 100000), disabled (bool), mirrorOf (string,
-//!   < 256 characters). `gtk-scale` stages 1..=4 (an int).
+//!   y (whole numbers, |v| < 100000, stored as integers), disabled (bool),
+//!   mirrorOf (string, < 256 characters). `gtk-scale` stages 1..=4 (an int).
 //! - `monitors.lua` is `$XDG_CONFIG_HOME/hypr/monitors.lua` (default
 //!   `~/.config`), read as text (symlinks followed, `\r\n`/`\r` read as
 //!   `\n`, at most 16 MiB) and parsed literally: **user Lua is never
@@ -76,12 +79,21 @@
 //!   the GTK scale and `GDK_SCALE` in the user environment (`systemctl
 //!   --user unset-environment GDK_SCALE` when it was unset; the previous
 //!   value came from `systemctl --user show-environment`).
+//! - A trial that reverted goes idle with `error`: the reason it ended
+//!   (empty for Revert, the deadline or a stop signal), then each problem of
+//!   the revert ("Could not restore displays: …", "Could not restore GTK
+//!   scale: …", "Configuration changed externally; its backup is in …"),
+//!   joined by spaces. `errorReason` (a string) and `errorProblems` (a list
+//!   of strings) hold the same texts apart, so the panel can translate each;
+//!   a command that clears `error` removes them.
 //! - A worker that died without reverting (SIGKILL, a crash): every action
 //!   first checks an active trial's `workerPid`. When /proc no longer shows
 //!   that pid running `worker --token <token>` and `trial.lock` is free,
 //!   the action runs the revert itself (monitors.lua only while it holds
-//!   `configAfter`), goes idle with the error "The display test stopped
-//!   unexpectedly. The previous settings were restored." and carries on.
+//!   `configAfter`), goes idle with the reason "The display test stopped
+//!   unexpectedly. The previous settings were restored." (with problems:
+//!   "The display test stopped unexpectedly." and the problems) and
+//!   carries on.
 //!
 //! ## FluxCast bridge
 //!
@@ -94,24 +106,33 @@
 //!
 //! - `check` → `{"ok","missingPackages":["fluxcast-git"|"ffmpeg"…],
 //!   "peers":[],"error":"Please install …"|""}`, exit 0.
-//! - `scan` runs `fluxcast --wfd-scan --wfd-timeout N` and prints one line:
+//! - `scan` runs `fluxcast --wfd-scan --wfd-timeout N` (bounded by a hard
+//!   deadline of 15 s at the default 8 s timeout) and prints one line:
 //!   `{"ok":true,"error":"","peers":[{"index","address" (upper case),
-//!   "name","source","wfdCapable"}]}`, exit 0; `{"ok":false,"error":"Scan
-//!   cancelled","peers":[]}`, exit 130, after a stop signal; the last
-//!   "ERROR:" line (or "Wireless display scan failed") with FluxCast's exit
-//!   status; the `check` reply for a missing package (exit 69).
+//!   "name" (U+0085, U+2028 and U+2029 in it become spaces),"source",
+//!   "wfdCapable"}]}`, exit 0; `{"ok":false,"error":"Scan
+//!   cancelled","peers":[]}`, exit 130, after a stop signal; the reason of
+//!   the last "ERROR:" line that gives one (or "Wireless display scan
+//!   failed") with FluxCast's exit status (exit 1 on deadline); "Wireless
+//!   display scan failed", exit 1, for output past 4 MiB; the `check` reply
+//!   for a missing package (exit 69). Only `\n`, `\r\n` and `\r` end a line.
 //! - `cast` runs `fluxcast --protocol wfd --wfd-peer MAC --monitor NAME
 //!   --output-res R --fps F --bitrate B --wfd-timeout T` and prints JSON
 //!   lines `{"type":"phase","phase":"starting|scanning|connecting|waiting|
 //!   casting|stopping|idle|error","detail"}` and finally
 //!   `{"type":"exit","expected","code"}` (code: FluxCast's exit status, or
-//!   minus the signal). Exit 0 after a stop signal or a clean end, else
+//!   minus the signal). An error's detail is the reason of an "ERROR:" line
+//!   (the text after its first marker, at the start of the line or after a
+//!   space); a bare "ERROR:" repeats the last reason, else "FluxCast
+//!   failed". Exit 0 after a stop signal or a clean end, else
 //!   FluxCast's status; 2 for an invalid address; 69 for a missing package.
 //! - FluxCast runs in its own session with standard output and error
-//!   merged into one pipe (a scan keeps 4 MiB, a cast line 64 KiB),
+//!   merged into one pipe (a scan keeps 4 MiB and fails past it, a cast
+//!   line keeps 64 KiB; the rest is read and dropped),
 //!   `PYTHONUNBUFFERED=1`, and `PR_SET_PDEATHSIG(SIGINT)`, its own cleanup
-//!   path, for when Quickshell SIGKILLs the bridge. The first stop signal
-//!   sends SIGINT to FluxCast; each later one SIGTERM to its process group.
+//!   path, for when Quickshell SIGKILLs the bridge. Stop signals escalate
+//!   `SIGINT` to FluxCast -> `SIGTERM` to its process group -> `SIGKILL` to
+//!   its process group.
 //!
 //! Helpers never exit 126 or 127 (the shell reads those as "no helper for
 //! this CPU"): 127 for a missing package became 69, and a FluxCast status of

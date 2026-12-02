@@ -3,9 +3,7 @@ import QtQuick
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import qs.Commons
-import qs.Commons as Commons
 import qs.Ui
-import qs.Ui as Ui
 import "kit"
 import "Model.js" as Model
 
@@ -15,7 +13,8 @@ import "Model.js" as Model
 // switchPanel(direction). The plugin has no settings, so no Settings page.
 //
 // Keyboard (one cursor, hover moves it too): j/k or arrows walk the stops,
-// h/l switch tabs and step brightness, Enter activates (opens a dropdown),
+// h/l move along the tab row (one stop; Enter opens the tab) and step
+// brightness, Enter activates (opens a dropdown),
 // m moves the display under the cursor with the arrows (Enter/Esc to drop),
 // w opens Wireless, r refreshes, Ctrl+S saves, Tab/Shift+Tab go
 // to the next bar panel, Esc reverts a running trial or closes.
@@ -56,7 +55,10 @@ PanelKeyCatcher {
   readonly property var brightnessState: brightnessTarget ? MonitorService.brightness[brightnessTarget] || null : null
   readonly property bool brightnessAvailable: !!brightnessState && brightnessState.available
   readonly property int brightnessPercent: brightnessState ? brightnessState.percent : 0
-  readonly property color changedColor: FoamyPalette.onSurface(FoamyPalette.warning)
+  // Measured on the footer's trial fill: the stricter of the surfaces it is
+  // drawn on (the popup otherwise), so it keeps one colour on both.
+  readonly property color changedColor: FoamyPalette.onSurface(FoamyPalette.warning, Qt.tint(FoamyPalette.background, FoamyPalette.fieldFill))
+  readonly property color errorColor: FoamyPalette.onSurface(FoamyPalette.error)
   readonly property var gtkScale: MonitorService.gtkScale
 
   readonly property var tabs: ["Display", "Advanced", "Wireless"]
@@ -78,13 +80,13 @@ PanelKeyCatcher {
     if (index >= 0)
       cursor.hover(index)
   }
+  // The cursor on the stop `key`; no cursor for a key no stop has (the
+  // preview's states without one).
   function place(key) {
-    var index = stops.indexOf(key)
-    if (index >= 0)
-      cursor.index = index
+    cursor.index = stops.indexOf(key)
   }
-  function stopIndex(prefix) {
-    return cursorKey.indexOf(prefix) === 0 ? Number(cursorKey.slice(prefix.length)) : -1
+  function stopIndex(key, prefix) {
+    return key.indexOf(prefix) === 0 ? Number(key.slice(prefix.length)) : -1
   }
 
   FoamyCursor {
@@ -117,10 +119,11 @@ PanelKeyCatcher {
   // ---- Strings ------------------------------------------------------------
   function tr(text, values) {
     // Helpers return English recovery messages plus opaque package/monitor
-    // details (and the service a cast's exit code). Translate only these
-    // known templates; never interpret or translate the detail (%1) itself.
+    // details, exit codes and system errors (and the service a cast's exit
+    // code). Translate only these known templates; never interpret or
+    // translate the detail (%1) itself.
     if (values === undefined) {
-      var templates = ["Please install %1", "Could not read display settings: %1", "Unsupported scale for %1", "Unsupported resolution or refresh rate for %1", "Cast ended (%1)"]
+      var templates = ["Please install %1", "Could not read display settings: %1", "Unsupported scale for %1", "Unsupported resolution or refresh rate for %1", "Cast ended (%1)", "Duplicate rules for %1; remove the duplicate before saving", "FluxCast exited with code %1", "Could not start FluxCast: %1", "Could not restore displays: %1", "Could not restore GTK scale: %1", "Configuration changed externally; its backup is in %1"]
       var whole = String(text)
       for (var i = 0; i < templates.length; i++) {
         var parts = templates[i].split("%1")
@@ -129,6 +132,20 @@ PanelKeyCatcher {
       }
     }
     return FoamyI18n.t(text, values)
+  }
+  // The error line: a refused command's error, else the state's. A display
+  // test that reverted also sends its reason and each problem of the revert
+  // apart (errorReason, errorProblems), so each known text is translated on
+  // its own; tool output in them stays as it is.
+  function errorText() {
+    if (MonitorService.error)
+      return tr(MonitorService.error)
+    const error = transaction.error || ""
+    const reason = transaction.errorReason
+    const problems = transaction.errorProblems
+    if (!error || typeof reason !== "string" || !Array.isArray(problems) || !problems.every(p => typeof p === "string"))
+      return tr(error)
+    return [reason].concat(problems).filter(p => p !== "").map(p => tr(p)).join(" ")
   }
   function friendlyDisplayName(monitor) {
     return tr(Model.friendlyMonitorLabel(monitor))
@@ -143,7 +160,7 @@ PanelKeyCatcher {
     if (phase === "stopping")
       return tr("Stopping…")
     if (phase === "error")
-      return MonitorService.castDetail
+      return tr(MonitorService.castDetail)
     return tr("Connecting to %1…", MonitorService.castTargetName)
   }
   readonly property var rotationOptions: [
@@ -235,16 +252,26 @@ PanelKeyCatcher {
     if (brightnessTarget && host.opened)
       MonitorService.readBrightness(brightnessTarget)
   }
-  function edit(changes, monitor) {
+  // `serial` is the dropdown pick the change comes from, if any.
+  function edit(changes, monitor, serial) {
     monitor = monitor || selected
-    if (!monitor || busy)
+    if (!monitor)
       return
+    // Nothing changes a display during a test. A list opened before the test
+    // began still takes a pick, so its field shows the setting in use again.
+    if (busy) {
+      pickRefused("patch", {
+        id: monitor.id,
+        changes: changes
+      }, serial, view)
+      return
+    }
     MonitorService.enqueue("patch", {
       id: monitor.id,
       changes: changes
-    })
+    }, serial, view)
   }
-  function setResolution(value) {
+  function setResolution(value, serial) {
     var size = value.split("x").map(Number)
     var rates = Model.refreshRatesFor(selected.availableModes, size[0], size[1])
     var scale = Model.validScale(selected.scale, size[0], size[1]) ? selected.scale : 1
@@ -253,7 +280,7 @@ PanelKeyCatcher {
       height: size[1],
       refreshRate: Model.nearestRate(rates, selected.refreshRate),
       scale: scale
-    })
+    }, selected, serial)
   }
   function rightEdge(exclude) {
     return enabledMonitorInfos.filter(function (m) {
@@ -275,7 +302,7 @@ PanelKeyCatcher {
     }
     edit(values)
   }
-  function setMirror(value) {
+  function setMirror(value, serial) {
     if (!selected)
       return
     var values = {
@@ -285,7 +312,7 @@ PanelKeyCatcher {
       values.x = rightEdge(selectedMonitor)
       values.y = 0
     }
-    edit(values)
+    edit(values, selected, serial)
   }
   function moveMonitor(name, x, y) {
     var monitor = transaction.draft.find(function (m) {
@@ -359,20 +386,20 @@ PanelKeyCatcher {
         field.open()
       return
     }
-    if (key.indexOf("tab:") === 0)
-      setTab(key.slice(4))
+    if (key === "tabs")
+      tabBar.activateCursor()
     else if (key.indexOf("box:") === 0) {
       var monitor = transaction.draft.find(function (m) {
-        return m.name === view.boxName(view.stopIndex("box:"))
+        return m.name === view.boxName(view.stopIndex(key, "box:"))
       })
       if (monitor)
         selectMonitor(monitor.id)
     } else if (key.indexOf("offline:") === 0) {
-      var off = offlineMonitors[stopIndex("offline:")]
+      let off = offlineMonitors[stopIndex(key, "offline:")]
       if (off)
         selectMonitor(off.id)
     } else if (key.indexOf("peer:") === 0)
-      connectPeer(MonitorService.wirelessPeers[stopIndex("peer:")])
+      connectPeer(MonitorService.wirelessPeers[stopIndex(key, "peer:")])
     else if (key === "identify")
       MonitorService.showIdentify()
     else if (key === "power")
@@ -421,27 +448,16 @@ PanelKeyCatcher {
       nudge(dx, dy)
       return
     }
-    var key = cursorKey
-    // The tabs are one row: j leaves it into the tab's content, k from the
-    // content returns to the active tab.
-    if (dy > 0 && key.indexOf("tab:") === 0) {
-      cursor.index = Math.min(stops.length - 1, stops.indexOf("tab:Wireless") + 1)
-      return
-    }
-    if (dy < 0 && cursor.index > 0 && stops[cursor.index - 1].indexOf("tab:") === 0) {
-      place("tab:" + activeTab)
-      return
-    }
     if (dy !== 0) {
       cursor.move(dy)
       return
     }
-    if (key === "brightness")
+    if (cursorKey === "tabs") {
+      tabBar.moveCursor(dx)
+      cursor.byKeys = true
+    } else if (cursorKey === "brightness") {
       stepBrightness(dx)
-    else if (key.indexOf("tab:") === 0) {
-      var next = tabs[Math.max(0, Math.min(tabs.length - 1, tabs.indexOf(key.slice(4)) + dx))]
-      setTab(next)
-      place("tab:" + next)
+      cursor.byKeys = true
     } else
       cursor.move(dx)
   }
@@ -473,12 +489,16 @@ PanelKeyCatcher {
       return
     if (text === "w" || text === "W") {
       setTab("Wireless")
-      place("tab:Wireless")
+      place("tabs")
+      cursor.byKeys = true
+      // A row that had the cursor already keeps its own tab cursor: put it
+      // on the tab w opened, so Enter there does not open another one.
+      tabBar.cursorIndex = tabBar.indexOf("Wireless")
     } else if (text === "r") {
       MonitorService.refresh()
       refreshBrightness()
     } else if (text === "m" && cursorKey.indexOf("box:") === 0)
-      moving = boxName(stopIndex("box:"))
+      moving = boxName(stopIndex(cursorKey, "box:"))
   }
   onCursorKeyChanged: defer(revealCursor)
   onTestingChanged: {
@@ -525,6 +545,38 @@ PanelKeyCatcher {
     function onTransactionChanged() {
       view.defer(view.ensureSelection)
     }
+    function onCommandRefused(action, payload, serial, requester) {
+      view.pickRefused(action, payload, serial, requester)
+    }
+  }
+  // A refused pick leaves the field's value as it was, so its dropdown would
+  // show the pick for its hold time. Only the refused pick, in the field it
+  // came from, shows the setting in use again (see Field.saveFailed): a
+  // newer pick there, even of the same value, waits for its own answer.
+  // Every bar's view counts its own picks, so a refusal of another view's
+  // pick (`requester`) leaves this view alone. A resolution pick also sends
+  // its refresh rate and scale; turning a display off or on also sends
+  // mirrorOf, but only a mode pick sends it without `disabled`.
+  function pickRefused(action, payload, serial, requester) {
+    if (requester !== view)
+      return
+    var changes = action === "patch" ? payload.changes : {}
+    if (action === "text-size")
+      textSizeField.saveFailed(serial)
+    else if (action === "cursor-size")
+      cursorSizeField.saveFailed(serial)
+    else if (action === "gtk-scale")
+      gtkScaleField.saveFailed(serial)
+    else if ("width" in changes)
+      resolutionField.saveFailed(serial)
+    else if ("refreshRate" in changes)
+      rateField.saveFailed(serial)
+    else if ("scale" in changes)
+      scaleField.saveFailed(serial)
+    else if ("transform" in changes)
+      orientationField.saveFailed(serial)
+    else if ("mirrorOf" in changes && !("disabled" in changes))
+      modeField.saveFailed(serial)
   }
   function ensureSelection() {
     if (selected || !transaction.draft.length)
@@ -554,14 +606,14 @@ PanelKeyCatcher {
   }
 
   function itemFor(key) {
-    if (key.indexOf("tab:") === 0)
-      return tabRepeater.itemAt(tabs.indexOf(key.slice(4)))
+    if (key === "tabs")
+      return tabBar
     if (key.indexOf("box:") === 0)
-      return diagram.boxItem(stopIndex("box:"))
+      return diagram.boxItem(stopIndex(key, "box:"))
     if (key.indexOf("offline:") === 0)
-      return offlineRepeater.itemAt(stopIndex("offline:"))
+      return offlineRepeater.itemAt(stopIndex(key, "offline:"))
     if (key.indexOf("peer:") === 0)
-      return peerRepeater.itemAt(stopIndex("peer:"))
+      return peerRepeater.itemAt(stopIndex(key, "peer:"))
     return ({
         identify: identifyButton,
         power: powerButton,
@@ -601,51 +653,24 @@ PanelKeyCatcher {
       showSettings: false     // nothing to set: Omarchy owns the language
     }
 
-    Item {
+    FoamyTabs {
       id: tabBar
       anchors.top: header.bottom
       width: parent.width
-      height: FoamyStyle.controlHeight + FoamyStyle.gap * 2
-      Rectangle {
-        anchors.bottom: parent.bottom
-        width: parent.width
-        height: 1
-        color: FoamyPalette.divider
-      }
-      Row {
-        anchors.left: parent.left
-        anchors.leftMargin: FoamyStyle.padding - FoamyStyle.gap
-        anchors.bottom: parent.bottom
-        spacing: FoamyStyle.gapSmall
-        enabled: !view.testing
-        Repeater {
-          id: tabRepeater
-          model: view.tabs
-          FoamyAction {
-            id: tabButton
-            required property string modelData
-            iconName: ""
-            label: view.tr(modelData)
-            height: FoamyStyle.controlHeight
-            foreground: view.activeTab === modelData ? FoamyPalette.text : FoamyPalette.secondaryText
-            hasCursor: view.hasCursor("tab:" + modelData)
-            onHoveredChanged: if (hovered)
-              view.hover("tab:" + modelData)
-            onClicked: view.setTab(modelData)
-            Rectangle {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              anchors.margins: FoamyStyle.gapSmall
-              anchors.bottomMargin: 0
-              height: 2
-              radius: 1
-              color: FoamyPalette.text
-              visible: view.activeTab === tabButton.modelData
-            }
-          }
+      enabled: !view.testing
+      value: view.activeTab
+      model: view.tabs.map(function (tab) {
+        return {
+          value: tab,
+          text: view.tr(tab)
         }
+      })
+      hasCursor: view.hasCursor("tabs")
+      cursorByKeys: cursor.byKeys
+      onActivated: function (value) {
+        view.setTab(value)
       }
+      onHovered: view.hover("tabs")
     }
 
     Flickable {
@@ -680,8 +705,8 @@ PanelKeyCatcher {
         Label {
           width: content.inner
           visible: view.actionError !== ""
-          text: view.tr(view.actionError)
-          color: Commons.Color.urgent
+          text: view.errorText()
+          color: view.errorColor
           wrapMode: Text.WordWrap
           Accessible.role: Accessible.AlertMessage
         }
@@ -737,6 +762,7 @@ PanelKeyCatcher {
                   tooltipText: view.tr("Identify displays")
                   foreground: FoamyPalette.secondaryText
                   hasCursor: view.hasCursor("identify")
+                  cursorByKeys: cursor.byKeys
                   onHoveredChanged: if (hovered)
                     view.hover("identify")
                   onClicked: MonitorService.showIdentify()
@@ -756,6 +782,7 @@ PanelKeyCatcher {
               width: parent.width
               height: FoamyStyle.rowHeight
               hasCursor: view.hasCursor("offline:" + index)
+              byKeys: cursor.byKeys
               current: view.selectedMonitor === modelData.id
               onHovered: view.hover("offline:" + index)
               onClicked: view.selectMonitor(modelData.id)
@@ -788,8 +815,8 @@ PanelKeyCatcher {
             currentValue: view.selected ? view.selected.mirrorOf : ""
             options: view.mirrorOptions
             enabled: !!view.selected && view.selected.connected && !view.selected.disabled
-            onChanged: function (value) {
-              view.setMirror(value)
+            onChanged: function (value, serial) {
+              view.setMirror(value, serial)
             }
           }
           RowLayout {
@@ -799,15 +826,16 @@ PanelKeyCatcher {
               Layout.fillWidth: true
               elide: Text.ElideRight
             }
-            Button {
+            // Stays a cursor stop when it can't act (the last display on):
+            // inert, not disabled.
+            FoamyButton {
               id: powerButton
               text: view.tr(view.selected && view.selected.disabled ? "Turn on" : "Turn off")
-              enabled: !!view.selected && view.selected.connected && (view.selected.disabled || view.activeCount > 1)
+              actionEnabled: !!view.selected && view.selected.connected && (view.selected.disabled || view.activeCount > 1)
               hasCursor: view.hasCursor("power")
-              onHovered: function (hovered) {
-                if (hovered)
-                  view.hover("power")
-              }
+              cursorByKeys: cursor.byKeys
+              onHoveredChanged: if (hovered)
+                view.hover("power")
               onClicked: view.toggleDisplay()
             }
           }
@@ -825,8 +853,8 @@ PanelKeyCatcher {
               dirty: view.marked("resolution")
               options: Model.resolutionOptions(view.selected)
               currentValue: view.selected ? view.selected.width + "x" + view.selected.height : ""
-              onChanged: function (value) {
-                view.setResolution(value)
+              onChanged: function (value, serial) {
+                view.setResolution(value, serial)
               }
             }
             Field {
@@ -837,10 +865,10 @@ PanelKeyCatcher {
               dirty: view.marked("rate")
               options: view.rateOptions
               currentValue: view.selected ? String(view.selected.refreshRate) : ""
-              onChanged: function (value) {
+              onChanged: function (value, serial) {
                 view.edit({
                   refreshRate: Number(value)
-                })
+                }, view.selected, serial)
               }
             }
             Field {
@@ -851,10 +879,10 @@ PanelKeyCatcher {
               dirty: view.marked("scale")
               options: view.scaleOptions
               currentValue: view.scaleValue
-              onChanged: function (value) {
+              onChanged: function (value, serial) {
                 view.edit({
                   scale: Number(value)
-                })
+                }, view.selected, serial)
               }
             }
             Field {
@@ -870,20 +898,22 @@ PanelKeyCatcher {
                 }
               })
               currentValue: view.selected ? String(view.selected.transform) : "0"
-              onChanged: function (value) {
+              onChanged: function (value, serial) {
                 view.edit({
                   transform: Number(value)
-                })
+                }, view.selected, serial)
               }
             }
           }
           // Bleeds by its inset so the label and slider line up with the fields.
           FoamyCursorSurface {
             id: brightnessRow
-            x: -FoamyStyle.gap
+            anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width + FoamyStyle.gap * 2
             height: brightnessColumn.implicitHeight + FoamyStyle.gap * 2
+            cursorShape: Qt.ArrowCursor
             hasCursor: view.hasCursor("brightness")
+            byKeys: cursor.byKeys
             onHovered: view.hover("brightness")
             Column {
               id: brightnessColumn
@@ -941,8 +971,8 @@ PanelKeyCatcher {
             options: view.pxOptions(["9", "10", "11", "12", "14", "16", "20"])
             currentValue: String(Style.font.baseSize)
             enabled: !MonitorService.advancedBusy
-            onChanged: function (value) {
-              MonitorService.setTextSize(value)
+            onChanged: function (value, serial) {
+              MonitorService.setTextSize(value, serial, view)
             }
           }
           Field {
@@ -953,8 +983,8 @@ PanelKeyCatcher {
             options: view.pxOptions(["24", "30", "36", "48", "72", "96"])
             currentValue: String(MonitorService.cursorSize)
             enabled: !MonitorService.advancedBusy
-            onChanged: function (value) {
-              MonitorService.setCursorSize(value)
+            onChanged: function (value, serial) {
+              MonitorService.setCursorSize(value, serial, view)
             }
           }
           Field {
@@ -966,19 +996,20 @@ PanelKeyCatcher {
             options: view.gtkScaleOptions
             currentValue: view.gtkScale.value === null ? view.tr("Unavailable") : String(view.gtkScale.value)
             enabled: view.gtkScale.value !== null && view.gtkScale.error === ""
-            onChanged: function (value) {
+            onChanged: function (value, serial) {
               MonitorService.enqueue("gtk-scale", {
                 value: Number(value)
-              })
+              }, serial, view)
             }
           }
           Label {
             Layout.fillWidth: true
             Layout.columnSpan: 2
             text: view.tr(view.gtkScale.error || "Text and cursor size apply immediately. GTK scale is included in Save; reopen apps after keeping it.")
-            color: view.gtkScale.error ? Commons.Color.urgent : FoamyPalette.secondaryText
+            color: view.gtkScale.error ? view.errorColor : FoamyPalette.secondaryText
             small: true
             wrapMode: Text.WordWrap
+            Accessible.role: view.gtkScale.error ? Accessible.AlertMessage : Accessible.StaticText
           }
         }
 
@@ -1003,12 +1034,16 @@ PanelKeyCatcher {
               spinning: view.scanSpinning
               actionEnabled: MonitorService.castRunning ? !MonitorService.castExpectedStop : !MonitorService.scanning
               hasCursor: view.hasCursor("scan")
+              cursorByKeys: cursor.byKeys
               onHoveredChanged: if (hovered)
                 view.hover("scan")
               onClicked: view.scanOrStop()
             }
           }
           Label {
+            id: wirelessStatusLabel
+            objectName: "wirelessStatusLabel"
+            readonly property bool isError: MonitorService.castRunning ? MonitorService.castPhase === "error" : MonitorService.wirelessError !== ""
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
@@ -1016,8 +1051,9 @@ PanelKeyCatcher {
             bottomPadding: FoamyStyle.padding
             visible: text !== ""
             text: MonitorService.castRunning ? view.wirelessPhaseLabel() : MonitorService.wirelessError ? view.tr(MonitorService.wirelessError) : MonitorService.scanning || MonitorService.wirelessScanState === "idle" || MonitorService.wirelessPeers.length ? "" : view.tr("No receivers found")
-            color: MonitorService.wirelessError && !MonitorService.castRunning ? Commons.Color.urgent : FoamyPalette.mutedText
+            color: isError ? view.errorColor : FoamyPalette.mutedText
             small: true
+            Accessible.role: isError ? Accessible.AlertMessage : Accessible.StaticText
           }
           // A scan with nothing to show yet: a searching row where the list
           // will appear. The icon breathes unless motion is reduced.
@@ -1077,6 +1113,7 @@ PanelKeyCatcher {
               width: parent.width
               height: FoamyStyle.rowHeight
               hasCursor: view.hasCursor("peer:" + index)
+              byKeys: cursor.byKeys
               onHovered: view.hover("peer:" + index)
               onClicked: view.connectPeer(modelData)
               Accessible.role: Accessible.Button
@@ -1114,6 +1151,7 @@ PanelKeyCatcher {
       visible: shown
       clip: true
       Rectangle {
+        objectName: "monitorFooterFill"
         anchors.fill: parent
         bottomLeftRadius: Math.max(0, FoamyStyle.radius - FoamyStyle.borderWidth)
         bottomRightRadius: bottomLeftRadius
@@ -1148,35 +1186,34 @@ PanelKeyCatcher {
             small: true
             wrapMode: Text.WordWrap
           }
-          Button {
+          FoamyButton {
             visible: !view.busy && view.changeCount > 0
             text: view.tr("Discard")
             hasCursor: view.hasCursor("discard")
-            onHovered: function (hovered) {
-              if (hovered)
-                view.hover("discard")
-            }
+            cursorByKeys: cursor.byKeys
+            onHoveredChanged: if (hovered)
+              view.hover("discard")
             onClicked: MonitorService.enqueue("discard")
           }
-          Button {
+          FoamyButton {
             visible: view.testing
             text: view.tr("Revert")
             hasCursor: view.hasCursor("revert")
-            onHovered: function (hovered) {
-              if (hovered)
-                view.hover("revert")
-            }
+            cursorByKeys: cursor.byKeys
+            onHoveredChanged: if (hovered)
+              view.hover("revert")
             onClicked: view.decide("revert")
           }
-          PrimaryButton {
+          // Inert, still a cursor stop, while a disconnected display blocks saving.
+          FoamyButton {
+            kind: "primary"
             visible: (!view.busy && view.changeCount > 0) || view.testing
             text: view.tr(view.testing ? "Keep settings" : "Save")
-            enabled: view.testing || view.changeCount > 0 && !view.busy && !MonitorService.disconnectedDraft
+            actionEnabled: view.testing || view.changeCount > 0 && !view.busy && !MonitorService.disconnectedDraft
             hasCursor: view.hasCursor(view.testing ? "keep" : "save")
-            onHovered: function (hovered) {
-              if (hovered)
-                view.hover(view.testing ? "keep" : "save")
-            }
+            cursorByKeys: cursor.byKeys
+            onHoveredChanged: if (hovered)
+              view.hover(view.testing ? "keep" : "save")
             onClicked: view.testing ? view.decide("keep") : view.save()
           }
         }
@@ -1204,18 +1241,6 @@ PanelKeyCatcher {
     font.family: FoamyStyle.fontFamily
     font.pixelSize: small ? FoamyStyle.font.bodySmall : FoamyStyle.font.body
   }
-  component Button: Ui.Button {
-    bordered: true
-    fontFamily: FoamyStyle.fontFamily
-    fontSize: FoamyStyle.font.body
-    foreground: FoamyPalette.text
-    radius: FoamyStyle.radius
-    opacity: enabled ? 1 : FoamyStyle.disabledOpacity
-  }
-  component PrimaryButton: Button {
-    foreground: FoamyPalette.background
-    color: hot ? Qt.alpha(FoamyPalette.text, 0.85) : FoamyPalette.text
-  }
   component Field: Item {
     id: field
     property string stop: ""
@@ -1224,9 +1249,15 @@ PanelKeyCatcher {
     property string currentValue: ""
     property alias options: dropdown.options
     readonly property bool popupOpen: dropdown.popupOpen
-    signal changed(string value)
+    // `serial` is the dropdown's serial of the pick (changed(value, serial)).
+    signal changed(string value, int serial)
     function open() {
       dropdown.open()
+    }
+    // The pick `serial` failed to save. A newer pick on show, even of the
+    // same value, stays: its own answer is still to come.
+    function saveFailed(serial) {
+      dropdown.saveFailed(serial)
     }
     implicitWidth: dropdown.implicitWidth
     implicitHeight: fieldLabel.implicitHeight + FoamyStyle.gapSmall + dropdown.rowHeight
@@ -1255,12 +1286,13 @@ PanelKeyCatcher {
       showLabel: false
       value: field.currentValue
       hasCursor: view.hasCursor(field.stop)
+      cursorByKeys: cursor.byKeys
       onHovered: function (isHovered) {
         if (isHovered)
           view.hover(field.stop)
       }
-      onChanged: function (value) {
-        field.changed(value)
+      onChanged: function (value, serial) {
+        field.changed(value, serial)
       }
     }
   }
@@ -1354,6 +1386,9 @@ PanelKeyCatcher {
     property ArrangementDiagram canvas
     readonly property bool cursorHere: view.hasCursor("box:" + boxIndex)
     readonly property bool movingHere: view.moving === info.name
+    // The keys moved the cursor here: a 1 px accent border, where the
+    // pointer's cursor has the text colour. A drag or a move (2 px) wins.
+    readonly property bool keysHere: cursorHere && cursor.byKeys && !dragArea.dragging && !movingHere
 
     readonly property real baseX: (info.x - canvas.minX) * canvas.pxPerUnit
     readonly property real baseY: (info.y - canvas.minY) * canvas.pxPerUnit
@@ -1367,7 +1402,7 @@ PanelKeyCatcher {
     radius: FoamyStyle.radiusSmall
     color: info.focused ? Qt.tint(FoamyPalette.background, Qt.alpha(FoamyPalette.text, 0.18)) : cursorHere ? Qt.tint(FoamyPalette.background, FoamyPalette.hoverFill) : FoamyPalette.background
     border.width: dragArea.dragging || movingHere ? 2 : 1
-    border.color: dragArea.dragging || movingHere || cursorHere || info.focused ? FoamyPalette.text : FoamyPalette.divider
+    border.color: keysHere ? FoamyPalette.accent : dragArea.dragging || movingHere || cursorHere || info.focused ? FoamyPalette.text : FoamyPalette.divider
     z: dragArea.dragging || movingHere ? 10 : 1
     Accessible.role: Accessible.Button
     Accessible.name: info.label
@@ -1397,8 +1432,15 @@ PanelKeyCatcher {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.SizeAllCursor
-      onContainsMouseChanged: if (containsMouse)
-        view.hover("box:" + box.boxIndex)
+      onContainsMouseChanged: {
+        scenePoint = mapToItem(null, mouseX, mouseY)
+        if (containsMouse)
+          view.hover("box:" + box.boxIndex)
+      }
+      // While the keys drew the cursor, a real pointer move inside takes it
+      // back, as entering does. In scene coordinates: Qt re-sends hover when
+      // items move under a resting pointer, which is no move.
+      property point scenePoint
 
       property bool dragging: false
       property real startCanvasX: 0
@@ -1425,8 +1467,13 @@ PanelKeyCatcher {
         view.dragging = true
       }
       onPositionChanged: function (mouse) {
-        if (!dragging)
+        if (!dragging) {
+          const at = mapToItem(null, mouse.x, mouse.y)
+          if (containsMouse && cursor.byKeys && Math.abs(at.x - scenePoint.x) + Math.abs(at.y - scenePoint.y) > 0.01)
+            view.hover("box:" + box.boxIndex)
+          scenePoint = at
           return
+        }
         var unit = box.canvas.pxPerUnit
         var p = mapToItem(box.parent, mouse.x, mouse.y)
         var rawX = startLogicalX + (p.x - startCanvasX) / unit
