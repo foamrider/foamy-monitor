@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use foamy_helper::child::Bounded;
 use foamy_helper::fs::{ensure_private_dir, read_file_limited, write_atomic};
 use foamy_helper::lock::{FileLock, runtime_dir};
+use rustix::rand::GetRandomFlags;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -1135,18 +1136,12 @@ fn token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
-        // SAFETY: getrandom writes at most the given length into the buffer.
-        let got = unsafe {
-            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
-        };
-        if got < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error.to_string());
-            }
-        } else {
-            filled += got as usize;
-        }
+        // Flags 0: block until the pool is ready. retry_on_intr repeats an
+        // interrupted call; a short count continues the loop.
+        filled += rustix::io::retry_on_intr(|| {
+            rustix::rand::getrandom(&mut bytes[filled..], GetRandomFlags::empty())
+        })
+        .map_err(|e| io::Error::from(e).to_string())?;
     }
     // uuid4().hex
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
