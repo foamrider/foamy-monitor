@@ -204,6 +204,9 @@ Singleton {
     try {
       var result = JSON.parse(text)
       if (!result.ok) {
+        // A failed command that ran a recovery also sends the state it left.
+        if (result.state && JSON.stringify(transaction) !== JSON.stringify(result.state))
+          transaction = result.state
         commandFailed(result.error, action, payload, serial, requester)
         return
       }

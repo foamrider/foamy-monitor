@@ -692,28 +692,169 @@ fn eval_gtk_scale(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_gtk_scale(value: &Value) -> Result<(), String> {
-    eval_gtk_scale(value)?;
+/// The user session's `GDK_SCALE` as systemd holds it, Null when it is
+/// unset. It comes from the manager's `Environment` property, not from
+/// `systemctl show-environment`, which quotes some values (`$'3 '`).
+fn session_gtk_scale() -> Result<Value, String> {
+    let reply = run(&[
+        "busctl",
+        "--user",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "Environment",
+    ])?;
+    session_gtk_scale_of(&reply)
+}
+
+/// `GDK_SCALE` in busctl's JSON reply for the `Environment` property
+/// (`{"type":"as","data":["NAME=value", …]}`), Null when it is absent. Any
+/// other shape, and more than one `GDK_SCALE` entry, is an error: the value
+/// to restore must be the one systemd uses.
+fn session_gtk_scale_of(reply: &str) -> Result<Value, String> {
+    let invalid = || "The session environment is not a list of strings".to_owned();
+    let reply: Value = serde_json::from_str(reply).map_err(|_| invalid())?;
+    if reply.get("type").and_then(Value::as_str) != Some("as") {
+        return Err(invalid());
+    }
+    let entries = reply
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut value = Value::Null;
+    for entry in entries {
+        if let Some(scale) = entry
+            .as_str()
+            .ok_or_else(invalid)?
+            .strip_prefix("GDK_SCALE=")
+        {
+            if !value.is_null() {
+                return Err("The session environment sets GDK_SCALE more than once".into());
+            }
+            value = scale.into();
+        }
+    }
+    Ok(value)
+}
+
+fn set_session_gtk_scale(value: &str) -> Result<(), String> {
     run(&[
         "dbus-update-activation-environment",
         "--systemd",
-        &format!("GDK_SCALE={}", py::to_str(value)),
+        &format!("GDK_SCALE={value}"),
     ])
     .map(drop)
 }
 
-fn restore_gtk_scale(value: &Value, environment: &Value) -> Result<(), String> {
-    eval_gtk_scale(value)?;
-    let previous = environment.as_str().unwrap_or("");
-    run(&[
-        "dbus-update-activation-environment",
-        "--systemd",
-        &format!("GDK_SCALE={previous}"),
-    ])?;
-    if environment.is_null() {
-        run(&["systemctl", "--user", "unset-environment", "GDK_SCALE"])?;
+/// Records `value` under `key` in the trial's state (Null removes it).
+type Record<'a> = dyn FnMut(&str, Value) -> Result<(), String> + 'a;
+
+/// Puts the session's GDK_SCALE back to `before` (unset when it was unset).
+/// `record` records each step first ("restoring" before the first write,
+/// "emptied" after the empty value that precedes an unset); a step that
+/// cannot be recorded stops the restore before its write.
+fn restore_session(before: &Value, record: &mut Record<'_>) -> Result<(), String> {
+    record("gtkEnvironmentStep", "restoring".into())?;
+    set_session_gtk_scale(before.as_str().unwrap_or(""))?;
+    if before.is_null() {
+        unset_session_gtk_scale(record)?;
     }
     Ok(())
+}
+
+fn unset_session_gtk_scale(record: &mut Record<'_>) -> Result<(), String> {
+    record("gtkEnvironmentStep", "emptied".into())?;
+    run(&["systemctl", "--user", "unset-environment", "GDK_SCALE"]).map(drop)
+}
+
+/// The compositor's GDK_SCALE once a trial is over. Its own value cannot be
+/// read, and the most likely one is what its configuration gives
+/// (`configured`; the two can differ from the session's, which Omarchy
+/// copies from the configuration only at login). So it gets `configured`,
+/// unless the session ends on a non-empty value other than its value from
+/// before the trial (another program set it, or the trial's own value
+/// stays unproven): then the session's.
+fn compositor_target(session: &Value, before: &Value, configured: &Value) -> Value {
+    match session.as_str() {
+        Some(text) if !text.is_empty() && session != before => session.clone(),
+        _ => configured.clone(),
+    }
+}
+
+/// Sets the compositor to compositor_target(). A reload does not count: an
+/// `hl.env` call is made in every case.
+fn follow_session(session: &Value, before: &Value, configured: &Value) -> Result<(), String> {
+    eval_gtk_scale(&compositor_target(session, before, configured))
+}
+
+/// The configuration's GDK_SCALE for the compositor now: monitors.lua's
+/// setting (the user may have changed it during or after the trial), or
+/// `recorded` when the file has none. A file that cannot be read or
+/// interpreted is an error: nothing is written then.
+fn configured_now(recorded: &Value) -> Result<Value, String> {
+    match lua::gtk_scale_setting(&read_text(&config_path())?)? {
+        (value, Some(_)) => Ok(value.into()),
+        (_, None) => Ok(recorded.clone()),
+    }
+}
+
+/// The record that the compositor still has to follow (see
+/// finish_compositor): what a trial's end needs to compute its target.
+fn compositor_record(configured: &Value, before: &Value) -> Value {
+    json!({"configured": configured, "before": before})
+}
+
+/// A revert's problem when the session holds a GTK scale that may or may
+/// not be the trial's.
+const GTK_UNPROVEN: &str = "GTK scale was not restored because another program may have set it";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GtkRevert {
+    Restore,
+    Unset,
+    Leave,
+    Unproven,
+}
+
+/// What a revert does with the session's `GDK_SCALE`, from the trial's
+/// `gtkEnvironmentStep` (`step`), the session value before the trial, the
+/// trial's value and the live session value read just before.
+///
+/// GDK_SCALE belongs to the whole session; only a value that the trial is
+/// known to have written goes back. "intent" is recorded before the session
+/// write and "written" after it succeeded; "restoring" before a restore's
+/// first write and "emptied" after the empty value that precedes an unset,
+/// so a restore cut short is finished. The compositor then gets
+/// compositor_target(): its configuration's value (its own value cannot be
+/// read, so its configuration stands for it), or a session value other than
+/// the one from before the trial, which another program (or the unproven
+/// trial) left.
+///
+/// Limits, most needing another program's change in a short window: the
+/// systemd environment has no compare-and-set, so a change between the read
+/// and the write is overwritten; a program that sets exactly the trial's
+/// value during the preview or a restore cannot be told from the trial and
+/// is overwritten; an unreadable state file leaves the trial's value with
+/// nothing to repair it; the compositor's value cannot be read, so a change made only
+/// there is not seen (the session value stands for both); a token change
+/// after the session write is not handled inside the worker (commands take a
+/// trial over only under trial.lock).
+fn gtk_revert(step: &str, before: &Value, value: &str, live: &Value) -> GtkRevert {
+    let holds = |text: &str| live.as_str() == Some(text);
+    match step {
+        "written" | "restoring" | "legacy" if holds(value) => GtkRevert::Restore,
+        "intent" if holds(value) => GtkRevert::Unproven,
+        // An empty value is the restore's own only once "emptied" says so.
+        "restoring" if before.is_null() && holds("") => GtkRevert::Unproven,
+        "emptied" if holds("") => GtkRevert::Unset,
+        // The earlier version records no step: its own revert may have
+        // stopped between the empty value and the unset, and that version
+        // finished the unset.
+        "legacy" if before.is_null() && holds("") => GtkRevert::Unset,
+        _ => GtkRevert::Leave,
+    }
 }
 
 fn now() -> f64 {
@@ -752,6 +893,30 @@ fn trap_cancel() {
     }
 }
 
+/// Sets `key` to `value` in the state (Null removes it).
+fn set_or_remove(state: &mut State, key: &str, value: Value) {
+    if value.is_null() {
+        state.remove(key);
+    } else {
+        state.insert(key.into(), value);
+    }
+}
+
+/// Records the trial's GTK steps (see gtk_revert and finish_compositor) in
+/// one write, while the state still belongs to this worker's trial. It waits
+/// for state.lock within the store's 5 s deadline.
+fn record_trial(store: &Store, token: &str, entries: Vec<(&str, Value)>) -> Result<(), String> {
+    let _lock = store.lock("state.lock")?;
+    let mut state = store.read()?;
+    if get(&state, "token").as_str() != Some(token) {
+        return Err("This display test has ended".into());
+    }
+    for (key, value) in entries {
+        set_or_remove(&mut state, key, value);
+    }
+    store.write(&mut state)
+}
+
 /// The detached trial: apply, wait for Keep, Revert, a disconnect or the
 /// 15 s deadline, then save or roll back.
 fn worker(store: &Store, token: &str) -> Result<(), String> {
@@ -764,11 +929,12 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     }
     let snapshot = monitors(get(&state, "snapshot"), "The trial's snapshot")?;
     let proposed = monitors(get(&state, "draft"), "The trial's draft")?;
-    let plan = Trial::of(&state);
+    let mut plan = Trial::of(&state);
     let Trial {
         config_before,
         config_after,
         gtk_value,
+        session_at_apply,
         monitor_changes,
         ..
     } = &plan;
@@ -776,7 +942,11 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let gtk_changed = plan.gtk_changed();
     let config = config_path();
     let backup = store.directory.join("monitors.lua.backup");
-    let mut applied_gtk = false;
+    // This worker's own GTK step (see gtk_revert); the state file's copy is
+    // for a revert after its death.
+    let mut gtk_step = "";
+    // The session value the trial replaced, read just before its write.
+    let mut session_before = None;
     let mut wrote_config = false;
     trap_cancel();
 
@@ -786,9 +956,30 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             wait_verified(&proposed, 4)?;
         }
         if gtk_changed {
-            // Runtime-only until Keep; mark first so partial failures also restore it.
-            applied_gtk = true;
-            apply_gtk_scale(gtk_value)?;
+            // Runtime-only until Keep. Read again just before the claim: a
+            // session that holds the value already (another program may have
+            // set it since apply) gets no write and no step, so no revert
+            // takes it back. The compositor gets the value either way (apply
+            // recorded that it must get its target at the end of the trial;
+            // see finish_compositor).
+            let value = py::to_str(gtk_value);
+            let live = session_gtk_scale()?;
+            if live.as_str() != Some(value.as_str()) {
+                record_trial(
+                    store,
+                    token,
+                    vec![
+                        ("gtkEnvironmentStep", "intent".into()),
+                        ("gtkEnvironmentBefore", live.clone()),
+                    ],
+                )?;
+                session_before = Some(live);
+                gtk_step = "intent";
+                set_session_gtk_scale(&value)?;
+                gtk_step = "written";
+                record_trial(store, token, vec![("gtkEnvironmentStep", "written".into())])?;
+            }
+            eval_gtk_scale(gtk_value)?;
         }
         let deadline = Instant::now() + TRIAL;
         {
@@ -834,6 +1025,12 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
                 return Err(errors);
             }
             wait_verified(&proposed, 4)?;
+            if gtk_changed {
+                // The saved value, or a session value that another program
+                // set since. A failed write fails the Keep, so the revert
+                // sets the target.
+                follow_session(&session_gtk_scale()?, session_at_apply, gtk_value)?;
+            }
             let _lock = store.lock("state.lock")?;
             let mut state = store.read()?;
             state.insert("phase".into(), "idle".into());
@@ -841,7 +1038,10 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             state.insert("draft".into(), to_value(&proposed));
             clear_error(&mut state);
             state.insert("deadline".into(), 0.into());
+            state.remove("gtkEnvironmentStep");
             if gtk_changed {
+                // A display-only trial leaves an earlier trial's record.
+                state.remove("gtkCompositor");
                 state.insert(
                     "gtkScale".into(),
                     json!({"base": gtk_value.clone(), "value": gtk_value.clone()}),
@@ -857,6 +1057,9 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         Ok(false) => String::new(),
         Err(error) => error,
     };
+    if let Some(before) = session_before {
+        plan.environment_before = before;
+    }
 
     // The trial lock still owns the displays. A busy state reader or a broken
     // state file must never delay restoring the snapshot held by this worker.
@@ -879,11 +1082,15 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         reason = error;
     }
     let mut problems = Vec::new();
-    revert(
+    let pending = revert(
         &plan,
         &snapshot,
         wrote_config,
-        applied_gtk,
+        gtk_step,
+        // No GTK write without its record: a busy or broken state file stops
+        // the restore with a problem, and the trial stays for recovery when
+        // the state cannot be ended either.
+        &mut |key, value| record_trial(store, token, vec![(key, value)]),
         &backup,
         &mut problems,
     );
@@ -892,7 +1099,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     if get(&state, "token").as_str() != Some(token) {
         return Ok(());
     }
-    end_trial(&mut state, &plan, &snapshot, &reason, &problems);
+    end_trial(&mut state, &plan, &snapshot, &reason, &problems, pending);
     store.write(&mut state)
 }
 
@@ -902,7 +1109,13 @@ struct Trial {
     config_after: String,
     gtk_base: Value,
     gtk_value: Value,
+    /// The session value that a restore puts back.
     environment_before: Value,
+    /// The session value when the trial was applied, which decides the
+    /// compositor's target (see compositor_target).
+    session_at_apply: Value,
+    /// The recorded GTK step: "", intent, written, restoring or emptied.
+    environment_step: String,
     monitor_changes: bool,
 }
 
@@ -912,14 +1125,36 @@ impl Trial {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        Trial {
+        let mut trial = Trial {
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
             gtk_base: get(&gtk, "base").clone(),
             gtk_value: get(&gtk, "value").clone(),
             environment_before: get(state, "gtkEnvironmentBefore").clone(),
+            session_at_apply: get(state, "gtkCompositor")
+                .get("before")
+                .cloned()
+                .unwrap_or_default(),
+            environment_step: get(state, "gtkEnvironmentStep")
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
             monitor_changes: state.get("monitorChanges").is_none_or(py::truthy),
+        };
+        // A trial that the version before these records started (the plugin
+        // was updated while it ran): its worker records no step ("legacy",
+        // see gtk_revert; a recovery's own steps count once recorded), and
+        // the value before it is the session's at apply. It reverts as that
+        // version did: the session back while it holds the trial's value
+        // (or an empty value that replaced an unset one), the compositor on
+        // the configuration's.
+        if !state.contains_key("gtkCompositor") {
+            if trial.environment_step.is_empty() {
+                trial.environment_step = "legacy".into();
+            }
+            trial.session_at_apply = trial.environment_before.clone();
         }
+        trial
     }
 
     fn gtk_changed(&self) -> bool {
@@ -929,15 +1164,20 @@ impl Trial {
 
 /// The revert: monitors.lua back to configBefore if the trial wrote it and it
 /// still holds what the trial wrote, the displays back to the snapshot, the
-/// GTK scale back to its base. Each thing that failed is added to `problems`.
+/// session's GTK scale as gtk_revert decides from `gtk_step` (`record`
+/// records each restore step first), then the compositor's after it. Each
+/// thing that failed is added to `problems`. It returns the compositor
+/// record (see finish_compositor) when the compositor did not get its
+/// target.
 fn revert(
     trial: &Trial,
     snapshot: &[Monitor],
     wrote_config: bool,
-    applied_gtk: bool,
+    gtk_step: &str,
+    record: &mut Record<'_>,
     backup: &Path,
     problems: &mut Vec<String>,
-) {
+) -> Option<Value> {
     let config = config_path();
     let restored = (|| -> Result<(), String> {
         if wrote_config {
@@ -963,35 +1203,160 @@ fn revert(
     {
         problems.push(format!("Could not restore displays: {error}"));
     }
-    if applied_gtk && let Err(error) = restore_gtk_scale(&trial.gtk_base, &trial.environment_before)
-    {
-        problems.push(format!("Could not restore GTK scale: {error}"));
+    // A display-only trial leaves GDK_SCALE alone, in the session and the
+    // compositor.
+    if !trial.gtk_changed() {
+        return None;
+    }
+    let before = &trial.environment_before;
+    let pending = Some(compositor_record(&trial.gtk_base, &trial.session_at_apply));
+    // Read just before acting (see gtk_revert for the gaps that remain). An
+    // unknown session value leaves the compositor for the next command.
+    let live = match session_gtk_scale() {
+        Ok(live) => live,
+        Err(error) => {
+            problems.push(gtk_problem(error));
+            return pending;
+        }
+    };
+    let value = py::to_str(&trial.gtk_value);
+    let session = match gtk_revert(gtk_step, before, &value, &live) {
+        GtkRevert::Restore => restore_session(before, record).map(|()| before.clone()),
+        GtkRevert::Unset => unset_session_gtk_scale(record).map(|()| Value::Null),
+        GtkRevert::Unproven => {
+            problems.push(GTK_UNPROVEN.into());
+            Ok(live)
+        }
+        GtkRevert::Leave => Ok(live),
+    };
+    // A restore cut short leaves the session as the next read shows it.
+    let session = match session.or_else(|error| {
+        problems.push(gtk_problem(error));
+        session_gtk_scale()
+    }) {
+        Ok(session) => session,
+        Err(error) => {
+            problems.push(gtk_problem(error));
+            return pending;
+        }
+    };
+    let written = configured_now(&trial.gtk_base)
+        .and_then(|configured| follow_session(&session, &trial.session_at_apply, &configured));
+    match written {
+        Ok(()) => None,
+        Err(error) => {
+            problems.push(compositor_problem(&error));
+            pending
+        }
     }
 }
 
-/// The state after a revert: idle on the snapshot. Its error is `reason`
-/// with each of `problems` after it; `errorReason` and `errorProblems` hold
-/// the same texts apart, so the panel can translate each known one.
+fn gtk_problem(error: String) -> String {
+    format!("Could not restore GTK scale: {error}")
+}
+
+/// The problem of a compositor write at the end of a trial; a later
+/// successful write (see finish_compositor) removes it again.
+fn compositor_problem(error: &str) -> String {
+    format!("Could not set GTK scale in Hyprland: {error}")
+}
+
+/// Sets the compositor's GDK_SCALE that the end of a trial left undone
+/// (`gtkCompositor`: the trial's configured value and the session value
+/// from before it; see compositor_target), with configured_now(): a
+/// monitors.lua that cannot be interpreted keeps the record and writes
+/// nothing. Once the write succeeded, the
+/// record and the problem of the failed write go, and the state is saved at
+/// once (the command may still fail); a record that is not valid is
+/// dropped the same way. It returns the problem when the write failed
+/// again.
+fn finish_compositor(store: &Store, state: &mut State) -> Result<Option<String>, String> {
+    let Some(record) = state.get("gtkCompositor").cloned() else {
+        return Ok(None);
+    };
+    let field = |key: &str| record.get(key).unwrap_or(&Value::Null);
+    let (recorded, before) = (field("configured"), field("before"));
+    // The configured value is a whole number (lua::gtk_scale_setting).
+    if recorded.is_u64() && (before.is_null() || before.is_string()) {
+        let written = configured_now(recorded)
+            .map_err(|error| compositor_problem(&error))
+            .and_then(|configured| {
+                // A failed session read gets the session's text.
+                let session = session_gtk_scale().map_err(gtk_problem)?;
+                follow_session(&session, before, &configured).map_err(|e| compositor_problem(&e))
+            });
+        if let Err(problem) = written {
+            return Ok(Some(problem));
+        }
+        remove_compositor_problems(state);
+    }
+    state.remove("gtkCompositor");
+    store.write(state)?;
+    Ok(None)
+}
+
+/// The error without the problems of a failed compositor write; no error
+/// when nothing else is left.
+fn remove_compositor_problems(state: &mut State) {
+    let Some(problems) = get(state, "errorProblems").as_array() else {
+        return;
+    };
+    let prefix = compositor_problem("");
+    let kept: Vec<String> = problems
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|problem| !problem.starts_with(&prefix))
+        .map(str::to_owned)
+        .collect();
+    if kept.len() == problems.len() {
+        return;
+    }
+    let reason = get(state, "errorReason").as_str().unwrap_or("").to_owned();
+    if reason.is_empty() && kept.is_empty() {
+        clear_error(state);
+    } else {
+        set_error(state, &reason, &kept);
+    }
+}
+
+/// The error: `reason` with each of `problems` after it; `errorReason` and
+/// `errorProblems` hold the same texts apart, so the panel can translate
+/// each known one.
+fn set_error(state: &mut State, reason: &str, problems: &[String]) {
+    let mut error = reason.to_owned();
+    for problem in problems {
+        error.push(' ');
+        error.push_str(problem);
+    }
+    state.insert("error".into(), py::strip(&error).into());
+    state.insert("errorReason".into(), reason.into());
+    state.insert("errorProblems".into(), problems.into());
+}
+
+/// The state after a revert: idle on the snapshot, with the error of
+/// `reason` and `problems` (see set_error).
 fn end_trial(
     state: &mut State,
     trial: &Trial,
     snapshot: &[Monitor],
     reason: &str,
     problems: &[String],
+    pending: Option<Value>,
 ) {
-    let mut error = reason.to_owned();
-    for problem in problems {
-        error.push(' ');
-        error.push_str(problem);
-    }
     state.insert("phase".into(), "idle".into());
     state.insert("base".into(), to_value(snapshot));
     state.insert("draft".into(), to_value(snapshot));
-    state.insert("error".into(), py::strip(&error).into());
-    state.insert("errorReason".into(), reason.into());
-    state.insert("errorProblems".into(), problems.into());
+    set_error(state, reason, problems);
+    // Until a reply shows it (see act).
+    if !reason.is_empty() || !problems.is_empty() {
+        state.insert("errorUnseen".into(), true.into());
+    }
     state.insert("deadline".into(), 0.into());
+    state.remove("gtkEnvironmentStep");
     if trial.gtk_changed() {
+        // The compositor step outlives the trial until it succeeds. A
+        // display-only trial leaves an earlier trial's record alone.
+        set_or_remove(state, "gtkCompositor", pending.unwrap_or(Value::Null));
         state.insert(
             "gtkScale".into(),
             json!({"base": trial.gtk_base, "value": trial.gtk_base}),
@@ -1004,6 +1369,7 @@ fn clear_error(state: &mut State) {
     state.insert("error".into(), "".into());
     state.remove("errorReason");
     state.remove("errorProblems");
+    state.remove("errorUnseen");
 }
 
 /// Whether the trial's detached worker still runs: `workerPid` names a
@@ -1033,14 +1399,15 @@ fn worker_alive(state: &State) -> bool {
 /// every edit answered "already running". When the worker is gone and
 /// trial.lock is free (the worker holds it from its start; the pid covers
 /// the moment before it takes it), its revert runs here, under state.lock.
-fn recover_dead_trial(store: &Store, state: &mut State) -> Result<(), String> {
+/// It returns whether it ran.
+fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> {
     if !active(state) || worker_alive(state) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(_trial) =
         FileLock::try_exclusive(&store.directory.join("trial.lock")).map_err(|e| e.to_string())?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let mut trial = Trial::of(state);
     let mut problems = Vec::new();
@@ -1056,11 +1423,15 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<(), String> {
     let config = read_text(&config_path()).unwrap_or_default();
     let wrote_config = trial.config_after != trial.config_before && config == trial.config_after;
     let backup = store.directory.join("monitors.lua.backup");
-    revert(
+    let pending = revert(
         &trial,
         &snapshot,
         wrote_config,
-        trial.gtk_changed(),
+        &trial.environment_step,
+        &mut |key, value| {
+            set_or_remove(state, key, value);
+            store.write(state)
+        },
         &backup,
         &mut problems,
     );
@@ -1069,8 +1440,9 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<(), String> {
     } else {
         "The display test stopped unexpectedly."
     };
-    end_trial(state, &trial, &snapshot, reason, &problems);
-    store.write(state)
+    end_trial(state, &trial, &snapshot, reason, &problems, pending);
+    store.write(state)?;
+    Ok(true)
 }
 
 fn patch(state: &mut State, request: &Value) -> Result<(), String> {
@@ -1226,11 +1598,77 @@ fn read_request() -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
-fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String> {
+/// A failed action. `state` is the state to show with it when the command
+/// changed it (a recovery, a compositor retry) or it holds an error that no
+/// reply showed yet, so that problem, or its removal, reaches the user.
+pub struct ActionError {
+    pub message: String,
+    pub state: Option<Value>,
+}
+
+impl From<String> for ActionError {
+    fn from(message: String) -> Self {
+        ActionError {
+            message,
+            state: None,
+        }
+    }
+}
+
+/// The error parts that the end of a trial leaves (see end_trial).
+const ERROR_KEYS: [&str; 3] = ["error", "errorReason", "errorProblems"];
+
+fn command(store: &Store, action: &str, request: &Value) -> Result<Value, ActionError> {
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
-    recover_dead_trial(store, &mut state)?;
+    let read = state.clone();
+    // A recovery's compositor step was this command's try: no retry follows.
+    let retry = if recover_dead_trial(store, &mut state)? || active(&state) {
+        None
+    } else {
+        finish_compositor(store, &mut state)?
+    };
+    let shown = (state != read || state.contains_key("errorUnseen"))
+        .then(|| Value::Object(shown_state(&state)));
+    act(store, state, action, request, retry).map_err(|message| ActionError {
+        message,
+        state: shown,
+    })
+}
+
+/// The state as replies show it.
+fn shown_state(state: &State) -> State {
+    let mut shown = state.clone();
+    for hidden in [
+        "configBefore",
+        "configAfter",
+        "snapshot",
+        "gtkEnvironmentBefore",
+        "gtkEnvironmentStep",
+        "gtkCompositor",
+        "errorUnseen",
+    ] {
+        shown.remove(hidden);
+    }
+    shown
+}
+
+/// The action on `state`, after any recovery and compositor retry
+/// (`retry`: the problem of a failed one, shown when the action leaves no
+/// error and starts no trial).
+fn act(
+    store: &Store,
+    mut state: State,
+    action: &str,
+    request: &Value,
+    retry: Option<String>,
+) -> Result<Value, String> {
     let previous = Value::Object(state.clone());
+    // The error that the end of a trial left stays in this reply, whatever
+    // the action (Discard clears errors), so the user sees it once.
+    let unseen = state
+        .remove("errorUnseen")
+        .map(|_| ERROR_KEYS.map(|key| state.get(key).cloned()));
     let live = live_monitors()?;
     reconcile(&mut state, &live)?;
     let config = config_path();
@@ -1326,6 +1764,8 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
                 return Err("Fix Hyprland configuration errors before saving".into());
             }
             let token = token()?;
+            // The record of an earlier trial, kept when the worker does not start.
+            let earlier = state.get("gtkCompositor").cloned();
             let mut after = if edited.is_empty() {
                 before.clone()
             } else {
@@ -1333,12 +1773,17 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
             };
             if gtk_changed {
                 after = lua::update_gtk_scale(&after, &gtk_value)?;
-                let environment = run(&["systemctl", "--user", "show-environment"])?;
-                let previous = py::splitlines(&environment)
-                    .into_iter()
-                    .find_map(|line| line.strip_prefix("GDK_SCALE="))
-                    .map_or(Value::Null, |v| v.into());
-                state.insert("gtkEnvironmentBefore".into(), previous);
+                let session = session_gtk_scale()?;
+                // The compositor gets its target at the end of the trial; the
+                // record stays until that write succeeded, past the trial's
+                // end (see finish_compositor). It replaces an earlier
+                // trial's: this trial's end sets the compositor too (unless
+                // its worker does not start).
+                state.insert(
+                    "gtkCompositor".into(),
+                    compositor_record(&gtk_base, &session),
+                );
+                state.insert("gtkEnvironmentBefore".into(), session);
             }
             state.insert("phase".into(), "applying".into());
             state.insert("token".into(), token.clone().into());
@@ -1355,6 +1800,7 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
                 }
                 Err(error) => {
                     state.insert("phase".into(), "idle".into());
+                    set_or_remove(&mut state, "gtkCompositor", earlier.unwrap_or(Value::Null));
                     store.write(&mut state)?;
                     return Err(error);
                 }
@@ -1368,18 +1814,23 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
         }
         _ => {}
     }
+    // Not while a trial that this action started runs: a GTK trial
+    // replaced that record, and the next command after any trial retries.
+    if let Some(problem) = retry
+        && get(&state, "error").as_str().is_none_or(str::is_empty)
+        && !active(&state)
+    {
+        set_error(&mut state, "", &[problem]);
+    }
+    if let Some(error) = unseen {
+        for (key, value) in ERROR_KEYS.into_iter().zip(error) {
+            set_or_remove(&mut state, key, value.unwrap_or(Value::Null));
+        }
+    }
     if !py::eq(&Value::Object(state.clone()), &previous) {
         store.write(&mut state)?;
     }
-    let mut shown = state.clone();
-    for hidden in [
-        "configBefore",
-        "configAfter",
-        "snapshot",
-        "gtkEnvironmentBefore",
-    ] {
-        shown.remove(hidden);
-    }
+    let shown = shown_state(&state);
     let mut gtk = get(&state, "gtkScale")
         .as_object()
         .cloned()
@@ -1397,7 +1848,7 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, String
 
 /// One display action (not the worker): the request (patch, keep, revert,
 /// gtk-scale) is one JSON line on standard input.
-pub fn run_action(action: &str) -> Result<Value, String> {
+pub fn run_action(action: &str) -> Result<Value, ActionError> {
     let store = Store::open()?;
     let request = if ["patch", "keep", "revert", "gtk-scale"].contains(&action) {
         read_request()?
@@ -1443,6 +1894,99 @@ mod tests {
     fn footprints_are_logical_and_swap_when_rotated() {
         let m = monitor(json!({"width": 2560, "height": 1600, "scale": 1.6, "transform": 1}));
         assert_eq!(footprint(&m).unwrap(), (1000.0, 1600.0));
+    }
+
+    #[test]
+    fn gtk_reverts_restore_only_what_the_trial_wrote() {
+        use GtkRevert::{Leave, Restore, Unproven, Unset};
+        let one = json!("1");
+        let unset = Value::Null;
+        for (step, before, live, expected) in [
+            ("written", &one, json!("2"), Restore),
+            ("written", &one, json!("3"), Leave),
+            ("written", &one, json!("1"), Leave),
+            ("written", &unset, json!(""), Leave),
+            ("intent", &one, json!("1"), Leave),
+            ("intent", &one, json!("2"), Unproven),
+            ("intent", &one, json!("3"), Leave),
+            ("restoring", &one, json!("2"), Restore),
+            ("restoring", &one, json!("1"), Leave),
+            ("restoring", &one, json!("3"), Leave),
+            ("restoring", &one, json!(""), Leave),
+            ("restoring", &unset, Value::Null, Leave),
+            ("restoring", &unset, json!(""), Unproven),
+            ("emptied", &unset, json!(""), Unset),
+            ("emptied", &unset, Value::Null, Leave),
+            ("emptied", &unset, json!("2"), Leave),
+            ("emptied", &unset, json!("3"), Leave),
+            ("", &one, json!("2"), Leave),
+            ("legacy", &one, json!("2"), Restore),
+            ("legacy", &one, json!("3"), Leave),
+            ("legacy", &unset, json!("2"), Restore),
+            ("legacy", &unset, json!(""), Unset),
+            ("legacy", &one, json!(""), Leave),
+            ("legacy", &unset, Value::Null, Leave),
+        ] {
+            assert_eq!(
+                gtk_revert(step, before, "2", &live),
+                expected,
+                "{step} {before} {live}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compositor_gets_its_configuration_unless_the_session_moved() {
+        let configured = json!(1);
+        for (session, before, expected) in [
+            // The session ends where it was before the trial.
+            (json!("3"), json!("3"), json!(1)),
+            (json!("2"), json!("2"), json!(1)),
+            (Value::Null, Value::Null, json!(1)),
+            // Another program (or the unproven trial) left another value.
+            (json!("3"), json!("1"), json!("3")),
+            (json!("2"), Value::Null, json!("2")),
+            // Unset or empty, and not so before.
+            (Value::Null, json!("1"), json!(1)),
+            (json!(""), json!("1"), json!(1)),
+            (json!(""), Value::Null, json!(1)),
+        ] {
+            assert_eq!(
+                compositor_target(&session, &before, &configured),
+                expected,
+                "{session} {before}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_value_is_read_only_from_a_list_of_strings() {
+        let reply = |data: Value| json!({"type": "as", "data": data}).to_string();
+        for (data, expected) in [
+            (json!(["HOME=/home/a", "PATH=/usr/bin"]), Value::Null),
+            (json!(["GDK_SCALE="]), json!("")),
+            (json!(["GDK_SCALE=a=b"]), json!("a=b")),
+            (json!(["GDK_SCALE_X=4", "GDK_SCALE=2"]), json!("2")),
+            (json!([]), Value::Null),
+        ] {
+            assert_eq!(
+                session_gtk_scale_of(&reply(data.clone())),
+                Ok(expected),
+                "{data}"
+            );
+        }
+        for rejected in [
+            json!({"type": "s", "data": ["GDK_SCALE=2"]}).to_string(),
+            json!({"data": ["GDK_SCALE=2"]}).to_string(),
+            json!({"type": "as", "data": "GDK_SCALE=2"}).to_string(),
+            json!({"type": "as"}).to_string(),
+            reply(json!(["HOME=/home/a", 2])),
+            reply(json!(["GDK_SCALE=1", "GDK_SCALE=4"])),
+            "GDK_SCALE=2".to_owned(),
+            "{\"type\": \"as\", \"data\": [".to_owned(),
+        ] {
+            assert!(session_gtk_scale_of(&rejected).is_err(), "{rejected}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 #!/bin/bash
 # foamy-monitor's own tests; tests/validate.sh runs this after the linters.
 #   --ci    no Quickshell, no Omarchy host: the node tests and the helper's
-#           black-box suites (fake hyprctl, systemctl and FluxCast on PATH)
+#           black-box suites (fake hyprctl, systemctl, busctl and FluxCast
+#           on PATH)
 #   --fast  skip the offscreen Quickshell runtime tests
 # The other architecture's helper runs too when this machine can execute it
 # (qemu-user binfmt on x86_64).

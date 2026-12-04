@@ -39,49 +39,11 @@ pub fn universal_newlines(text: &str) -> String {
 }
 
 /// The lines a text-mode reader yields, without their ends: only `\n`,
-/// `\r\n` and a lone `\r` end a line (unlike [`splitlines`]); no empty
-/// last item for a trailing break.
+/// `\r\n` and a lone `\r` end a line (unlike `str.splitlines()`); no
+/// empty last item for a trailing break.
 pub fn text_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     text.split_terminator('\n')
         .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
-}
-
-/// `str.splitlines()`: splits on `\n`, `\r`, `\r\n`, `\v`, `\f`, U+001C..1E,
-/// U+0085, U+2028 and U+2029; no empty last item for a trailing break.
-pub fn splitlines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let breaks = matches!(
-            c,
-            '\n' | '\r'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        );
-        if !breaks {
-            continue;
-        }
-        lines.push(&text[start..at]);
-        let mut end = at + c.len_utf8();
-        if c == '\r'
-            && let Some(&(next, '\n')) = chars.peek()
-        {
-            chars.next();
-            end = next + 1;
-        }
-        start = end;
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
-    lines
 }
 
 /// Python truthiness of a JSON value.
@@ -534,12 +496,6 @@ mod tests {
 
     #[test]
     fn lines_and_spaces() {
-        assert_eq!(
-            splitlines("a\r\nb\rc\nd\u{2028}e\n"),
-            ["a", "b", "c", "d", "e"]
-        );
-        assert_eq!(splitlines("a\n\nb"), ["a", "", "b"]);
-        assert!(splitlines("").is_empty());
         let lines = |text| text_lines(text).collect::<Vec<_>>();
         assert_eq!(
             lines("a\r\nb\rc\nd\u{2028}e\u{85}f\u{b}g\n"),

@@ -101,10 +101,38 @@ and the stock scale buttons still reach it; a scale you pick in this panel is
 saved as a number for that display.
 
 Saving GTK scale updates `GDK_SCALE` in the Hyprland and D-Bus/systemd user
-environments. The plugin uses `systemctl --user show-environment` to preserve
-the previous value and `systemctl --user unset-environment GDK_SCALE` when a
-rollback must restore an unset value. These operations affect the user session;
-they do not manage system services or require administrator privileges.
+environments. The plugin reads the session value from the systemd manager's
+`Environment` property (`busctl --user --json=short get-property`), which gives
+it exactly as it is, to preserve the previous value, and uses
+`systemctl --user unset-environment GDK_SCALE` when a rollback must restore an
+unset value. A rollback restores `GDK_SCALE` only when the trial is on record
+as having written it and the session still holds the trial's value, so a value
+set elsewhere in the meantime stays; a trial does not write a value the session
+already holds. Hyprland's copy cannot be read, so its configuration stands for
+it: after a trial with a GTK change ends (Keep, Revert, timeout or recovery),
+Hyprland gets the GTK scale in monitors.lua (the saved value after Keep, the
+previous one otherwise), unless the session ends on a value other than the one
+it held when the trial started (another program set it): then Hyprland gets
+that value. When Hyprland refuses the value, the next panel command sets it,
+from monitors.lua as it is then.
+These operations affect the user session; they do not manage system services
+or require administrator privileges.
+
+Known limits; most need another program to change `GDK_SCALE` within a short
+window, many of them while the trial's process dies:
+
+- The systemd user environment has no compare-and-set: a change between the
+  plugin's read and its write is overwritten.
+- A program that sets exactly the trial's value at any time during the
+  preview, or while a rollback runs, cannot be told from the trial: the
+  rollback puts the previous value back over it.
+- A state file that cannot be read leaves the session and Hyprland on the
+  trial's value, with nothing to repair or report it. (A state file locked
+  for more than 5 s is repaired by the recovery.)
+- Hyprland's copy of the value cannot be read, so a change made only there is
+  not seen; the session value stands for both.
+- A takeover of the trial after the session write is not handled inside the
+  trial's process; commands take over a trial only under its lock.
 
 ## Language
 
@@ -218,8 +246,8 @@ qemu-user can run it.
 The helper tests run this machine's `bin/<arch>/foamy-monitor-helper`;
 `FOAMY_HELPER='["/abs/path/bin/aarch64/foamy-monitor-helper"]'` picks another
 (aarch64 runs through qemu-user binfmt). They put only fake `hyprctl`,
-`systemctl`, `dbus-update-activation-environment`, `fluxcast` and `ffmpeg`
-on PATH, with temp HOME/XDG dirs; the runtime tests put fake `hyprctl`,
+`systemctl`, `busctl`, `dbus-update-activation-environment`, `fluxcast` and
+`ffmpeg` on PATH, with temp HOME/XDG dirs; the runtime tests put fake `hyprctl`,
 brightness, `gsettings`, `omarchy-display-text-size`, FluxCast and `ffmpeg`
 commands, and a `bash` that logs each helper run, first on PATH. Nothing reaches the live
 session, the displays or a wireless receiver. The runtime tests use the foamy-kit
