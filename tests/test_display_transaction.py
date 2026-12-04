@@ -185,6 +185,8 @@ elif args[0] in ('eval','reload'):
         environment=json.loads(env_path.read_text())
         environment.update(systemd=os.environ['TEST_SET_SESSION'],dbus=os.environ['TEST_SET_SESSION'])
         env_path.write_text(json.dumps(environment))
+    if args[0]=='reload' and os.environ.get('TEST_AFTER_RELOAD'):
+        (Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').write_text(os.environ['TEST_AFTER_RELOAD'])
     # Another trial takes the state over while this one sets its displays.
     if args[0]=='eval' and os.environ.get('TEST_STEAL_STATE'):
         state_path=Path(os.environ['TEST_STEAL_STATE'])
@@ -550,12 +552,12 @@ class DisplayModelTests(unittest.TestCase):
         status = self.c.call("status")
         self.assertTrue(status["ok"])
         self.assertIsNone(status["gtkScale"]["base"])
-        self.assertTrue(status["gtkScale"]["error"])
+        self.assertIn("monitors.lua", status["gtkScale"]["error"])
         ident = status["state"]["draft"][0]["id"]
         self.assertTrue(self.c.call("patch", {"id": ident, "changes": {"x": 5}})["ok"])
         reply = self.c.call("apply")
         self.assertFalse(reply["ok"])
-        self.assertTrue(reply["error"])
+        self.assertIn("monitors.lua", reply["error"])
         self.assertEqual(self.c.call("status")["state"]["phase"], "idle")
         self.assertEqual(self.c.config.read_bytes(), original)
         self.assertNotIn("hyprctl\teval", self.c.calls.read_text())
@@ -2065,10 +2067,26 @@ class WorkerIntegrationTests(unittest.TestCase):
                 self.assertIsNone(self.gtk()["systemd"])
                 self.assertEqual(self.gtk()["compositor"], "1")
 
+    def test_interrupted_recovery_preserves_its_recorded_step_for_a_legacy_trial(self):
+        self.gtk_environment.write_text(json.dumps(dict(compositor="1", systemd=None, dbus="1")))
+        result = self.stage_gtk_trial()
+        self.wait_phase("testing")
+        self.kill_worker(result["state"]["workerPid"])
+        self.legacy(result)
+        # The recovery wrote the empty value but died before recording that
+        # it did so. The next recovery has no proof that it owns that value.
+        killed = self.c.run(
+            "status", extra={"TEST_KILL_AFTER": "dbus-update-activation-environment --systemd GDK_SCALE=$"}
+        )
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        state = self.call("status")["state"]
+        self.assertIn(translated(GTK_UNPROVEN), state["errorProblems"])
+        self.assertEqual(self.gtk()["systemd"], "")
+
     def test_the_end_of_a_trial_uses_monitors_lua_as_it_is_then(self):
         # During a trial from 1 to 2 the user set 3 in monitors.lua (and
         # Hyprland loaded it). Revert and a recovery give the compositor 3.
-        three = self.original.replace('"GDK_SCALE", "1"', '"GDK_SCALE", "3"')
+        three = self.original.replace('"GDK_SCALE", "1"', '[=[GDK_SCALE]=], "3"')
         for end in ("revert", "recovery"):
             with self.subTest(end):
                 self.c.reset(self.original)
@@ -2089,12 +2107,16 @@ class WorkerIntegrationTests(unittest.TestCase):
         # command sets its value.
         self.refused_revert()
         self.call("status", extra=self.REFUSE_1)
-        self.config.write_text('do hl.env("GDK_SCALE", "3") end\n')
-        writes = self.c.calls.read_text().count("hl.env")
-        state = self.call("discard")["state"]
-        self.assertEqual(self.c.calls.read_text().count("hl.env"), writes)
-        self.assertTrue(state["error"].startswith("Could not set GTK scale in Hyprland: "), state["error"])
-        self.assertIn("monitors.lua", state["error"])
+        # Lua reads LF + CR as one line break. The text reader translates
+        # it to two, which makes the original long-bracket key ambiguous.
+        for source in ('local key = "GDK_SCALE"\nhl.env(key, "3")\n', 'hl.env([[\n\rGDK_SCALE]], "3")\n'):
+            with self.subTest(source=source):
+                self.config.write_bytes(source.encode())
+                writes = self.c.calls.read_text().count("hl.env")
+                state = self.call("status")["state"]
+                self.assertEqual(self.c.calls.read_text().count("hl.env"), writes)
+                self.assertTrue(state["error"].startswith("Could not set GTK scale in Hyprland: "), state["error"])
+                self.assertIn("monitors.lua", state["error"])
         self.config.write_text(self.original.replace('"GDK_SCALE", "1"', '"GDK_SCALE", "3"'))
         self.call("status")
         self.assertEqual(self.gtk()["compositor"], "3")
@@ -2152,7 +2174,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                 saved["gtkCompositor"] = record
                 path.write_text(json.dumps(saved))
                 self.call("status")
-                self.call("status")
+                self.assertNotIn("gtkCompositor", json.loads(path.read_text()))
                 self.assertNotIn("hl.env", self.c.calls.read_text())
 
     def test_a_retry_keeps_the_other_problems(self):
@@ -2234,6 +2256,8 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertFalse(kept["ok"])
         self.assertEqual(kept["error"], "This display test has ended")
         self.assertEqual(kept.get("state", {}).get("errorProblems"), [translated(GTK_UNPROVEN)])
+        self.assertFalse(self.call("keep", {"token": state["token"]})["ok"])
+        self.assertEqual(self.call("discard")["state"]["error"], "")
 
     def test_a_session_change_before_the_gtk_write_is_what_goes_back(self):
         # Another program sets the session from 1 to 3 while the trial sets
@@ -2251,6 +2275,22 @@ class WorkerIntegrationTests(unittest.TestCase):
                     self.kill_worker(state["workerPid"])
                 self.wait_phase("idle")
                 self.assertEqual(self.gtk(), self.everywhere("3"))
+
+    def test_keep_reads_the_setting_after_reload(self):
+        for line, valid in [('hl.env("GDK_SCALE", "3")', True), ("-- removed", False)]:
+            with self.subTest(line=line):
+                self.c.reset(self.original)
+                edited = self.original.replace('hl.env("GDK_SCALE", "1")', line)
+                self.assertNotEqual(edited, self.original)
+                self.stage_gtk_trial({"TEST_AFTER_RELOAD": edited})
+                state = self.wait_phase("testing")["state"]
+                saved = self.ended_in_file(self.call("keep", {"token": state["token"]}))
+                self.assertEqual(self.config.read_text(), edited)
+                if valid:
+                    self.assertEqual(saved["error"], "")
+                    self.assertEqual(self.gtk()["compositor"], "3")
+                else:
+                    self.assertIn("monitors.lua", saved["error"])
 
     def test_keep_fails_when_the_compositor_refuses_the_session_value(self):
         # Another program set the session to 3 during the test, and the

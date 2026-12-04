@@ -88,7 +88,8 @@ fn read_text(path: &Path) -> Result<String, String> {
     if bytes.len() as u64 > FILE_LIMIT {
         return Err(format!("{} is larger than 16 MiB", path.display()));
     }
-    let text = std::str::from_utf8(&bytes).map_err(|e| py::decode_error(&bytes, &e))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("{}: {}", path.display(), py::decode_error(&bytes, &e)))?;
     Ok(py::universal_newlines(text))
 }
 
@@ -793,10 +794,12 @@ fn follow_session(session: &Value, before: &Value, configured: &Value) -> Result
 /// setting (the user may have changed it during or after the trial), or
 /// `recorded` when the file has none. A file that cannot be read or
 /// interpreted is an error: nothing is written then.
-fn configured_now(recorded: &Value) -> Result<Value, String> {
+fn configured_now(recorded: Option<&Value>) -> Result<Value, String> {
     match lua::gtk_scale_setting(&read_text(&config_path())?)? {
         (value, Some(_)) => Ok(value.into()),
-        (_, None) => Ok(recorded.clone()),
+        (_, None) => recorded
+            .cloned()
+            .ok_or_else(|| "The saved GDK_SCALE setting is missing from monitors.lua".into()),
     }
 }
 
@@ -1029,7 +1032,13 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
                 // The saved value, or a session value that another program
                 // set since. A failed write fails the Keep, so the revert
                 // sets the target.
-                follow_session(&session_gtk_scale()?, session_at_apply, gtk_value)?;
+                let configured = configured_now(None)?;
+                let session = session_gtk_scale()?;
+                if gtk_step == "written" && session.as_str() == Some(&py::to_str(gtk_value)) {
+                    eval_gtk_scale(&configured)?;
+                } else {
+                    follow_session(&session, session_at_apply, &configured)?;
+                }
             }
             let _lock = store.lock("state.lock")?;
             let mut state = store.read()?;
@@ -1240,7 +1249,7 @@ fn revert(
             return pending;
         }
     };
-    let written = configured_now(&trial.gtk_base)
+    let written = configured_now(Some(&trial.gtk_base))
         .and_then(|configured| follow_session(&session, &trial.session_at_apply, &configured));
     match written {
         Ok(()) => None,
@@ -1278,7 +1287,7 @@ fn finish_compositor(store: &Store, state: &mut State) -> Result<Option<String>,
     let (recorded, before) = (field("configured"), field("before"));
     // The configured value is a whole number (lua::gtk_scale_setting).
     if recorded.is_u64() && (before.is_null() || before.is_string()) {
-        let written = configured_now(recorded)
+        let written = configured_now(Some(recorded))
             .map_err(|error| compositor_problem(&error))
             .and_then(|configured| {
                 // A failed session read gets the session's text.
@@ -1286,30 +1295,43 @@ fn finish_compositor(store: &Store, state: &mut State) -> Result<Option<String>,
                 follow_session(&session, before, &configured).map_err(|e| compositor_problem(&e))
             });
         if let Err(problem) = written {
+            if update_compositor_problem(state, Some(&problem)) {
+                store.write(state)?;
+            }
             return Ok(Some(problem));
         }
-        remove_compositor_problems(state);
+        update_compositor_problem(state, None);
     }
     state.remove("gtkCompositor");
     store.write(state)?;
     Ok(None)
 }
 
-/// The error without the problems of a failed compositor write; no error
-/// when nothing else is left.
-fn remove_compositor_problems(state: &mut State) {
+/// Replaces a recorded compositor problem with the latest result, preserving
+/// the other problems from the trial. Returns true when the report changed.
+fn update_compositor_problem(state: &mut State, latest: Option<&str>) -> bool {
     let Some(problems) = get(state, "errorProblems").as_array() else {
-        return;
+        return false;
     };
     let prefix = compositor_problem("");
-    let kept: Vec<String> = problems
+    let mut kept: Vec<String> = problems
         .iter()
         .filter_map(Value::as_str)
         .filter(|problem| !problem.starts_with(&prefix))
         .map(str::to_owned)
         .collect();
     if kept.len() == problems.len() {
-        return;
+        return false;
+    }
+    if let Some(problem) = latest {
+        kept.push(problem.to_owned());
+        if problems
+            .iter()
+            .filter_map(Value::as_str)
+            .eq(kept.iter().map(String::as_str))
+        {
+            return false;
+        }
     }
     let reason = get(state, "errorReason").as_str().unwrap_or("").to_owned();
     if reason.is_empty() && kept.is_empty() {
@@ -1317,6 +1339,7 @@ fn remove_compositor_problems(state: &mut State) {
     } else {
         set_error(state, &reason, &kept);
     }
+    true
 }
 
 /// The error: `reason` with each of `problems` after it; `errorReason` and
@@ -1628,12 +1651,25 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, Action
     } else {
         finish_compositor(store, &mut state)?
     };
-    let shown = (state != read || state.contains_key("errorUnseen"))
-        .then(|| Value::Object(shown_state(&state)));
-    act(store, state, action, request, retry).map_err(|message| ActionError {
-        message,
-        state: shown,
-    })
+    let unseen = state.contains_key("errorUnseen");
+    let shown = (state != read || unseen).then(|| Value::Object(shown_state(&state)));
+    match act(store, state, action, request, retry) {
+        Ok(result) => Ok(result),
+        Err(message) => {
+            if unseen {
+                // The error reply delivers this warning too. Keep any other
+                // state changes the command already wrote under this lock.
+                let mut current = store.read()?;
+                if current.remove("errorUnseen").is_some() {
+                    store.write(&mut current)?;
+                }
+            }
+            Err(ActionError {
+                message,
+                state: shown,
+            })
+        }
+    }
 }
 
 /// The state as replies show it.

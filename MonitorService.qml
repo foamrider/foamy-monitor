@@ -205,7 +205,13 @@ Singleton {
       var result = JSON.parse(text)
       if (!result.ok) {
         // A failed command that ran a recovery also sends the state it left.
-        if (result.state && JSON.stringify(transaction) !== JSON.stringify(result.state))
+        const state = result.state
+        function validRows(rows) {
+          return Array.isArray(rows) && rows.every(function (row) {
+            return row && typeof row.id === "string" && typeof row.name === "string"
+          })
+        }
+        if (state && ["idle", "applying", "testing", "saving", "reverting"].indexOf(state.phase) >= 0 && validRows(state.base) && validRows(state.draft) && JSON.stringify(transaction) !== JSON.stringify(state))
           transaction = result.state
         commandFailed(result.error, action, payload, serial, requester)
         return

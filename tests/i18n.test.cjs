@@ -233,10 +233,14 @@ test('a failed command that ran a recovery shows the problem the recovery left',
   vm.runInContext(`var MonitorService = this; ${viewFunctions}`, context);
   const reason = 'The display test stopped unexpectedly.';
   const problem = 'GTK scale was not restored because another program may have set it';
-  const state = { phase: 'idle', error: `${reason} ${problem}`, errorReason: reason, errorProblems: [problem] };
+  const state = { phase: 'idle', base: [], draft: [], error: `${reason} ${problem}`, errorReason: reason, errorProblems: [problem] };
   context.acceptResult(JSON.stringify({ ok: false, error: 'This display test has ended', state }), 'keep', {}, 0, null);
   const no = key => I.text(key, 'no');
   assert.equal(context.errorText(), `${no('This display test has ended')}\n${no(reason)} ${no(problem)}`);
+  const recovered = context.transaction;
+  context.acceptResult(JSON.stringify({ ok: false, error: 'invalid draft', state: { ...state, draft: null } }), 'status', {}, 0, null);
+  assert.equal(context.transaction, recovered);
+  assert.equal(context.statusError, 'invalid draft');
 });
 
 test('a cast error shows translated while the cast is still running', () => {
