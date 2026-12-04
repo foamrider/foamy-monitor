@@ -220,16 +220,42 @@ fn gtk_scale_local(
     Ok((whole_number(&source[span.0..span.1])?, span))
 }
 
+/// A single literal key. Escaped or computed keys can name GDK_SCALE too,
+/// so an unrecognized key prevents any write based on this configuration.
+fn env_key(token: &str) -> Option<&str> {
+    if let Some(rest) = token.strip_prefix('[') {
+        let width = rest.find('[')? + 2;
+        let body = token.get(width..token.len().checked_sub(width)?)?;
+        let key = body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix(['\r', '\n']))
+            .unwrap_or(body);
+        // The text reader turns Lua's LF-CR newline into two line breaks.
+        // A second leading newline makes the original key ambiguous.
+        return (!key.starts_with(['\r', '\n'])).then_some(key);
+    }
+    let quote = token.chars().next()?;
+    if !matches!(quote, '\'' | '"') || token.contains('\\') {
+        return None;
+    }
+    token.strip_prefix(quote)?.strip_suffix(quote)
+}
+
 /// The GTK scale monitors.lua sets (1 without a setting) and the span of
 /// its literal, for an update in place.
 pub fn gtk_scale_setting(source: &str) -> Result<(u64, Option<(usize, usize)>), String> {
     let tokens = code_tokens(source);
     let texts: Vec<&str> = tokens.iter().map(|t| t.text).collect();
     let mut found = Vec::new();
-    for i in 0..tokens.len().saturating_sub(4) {
-        if texts[i..i + 4] != ["hl", ".", "env", "("]
-            || !matches!(texts[i + 4], "\"GDK_SCALE\"" | "'GDK_SCALE'")
-        {
+    for i in 0..tokens.len().saturating_sub(3) {
+        if texts[i..i + 4] != ["hl", ".", "env", "("] {
+            continue;
+        }
+        let key = texts.get(i + 4).and_then(|token| env_key(token));
+        if key.is_none() || texts.get(i + 5) != Some(&",") {
+            return Err("Use a literal environment key in hl.env in monitors.lua".into());
+        }
+        if key != Some("GDK_SCALE") {
             continue;
         }
         let prefix = &source[line_start(source, tokens[i].start)..tokens[i].start];
