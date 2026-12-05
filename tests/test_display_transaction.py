@@ -20,6 +20,7 @@ import os
 import platform
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import struct
@@ -196,6 +197,7 @@ elif args[0] in ('eval','reload'):
             if len(fields) in (4,5) and fields[-1]: saved[fields[-1]]=fields
         chosen,lowest=False,None
         for row in rows:
+            if row['disabled'] or row.get('mirrorOf'): continue
             fields=saved.get(row['description'])
             if fields and args==['reload']:
                 if fields[0]:
@@ -206,7 +208,6 @@ elif args[0] in ('eval','reload'):
                     x,y=fields[1].split('x');row.update(x=int(x),y=int(y))
                 if fields[2]: row['scale']=float(fields[2])
                 if len(fields)==5 and fields[3]: row['transform']=int(fields[3])
-            if row['disabled'] or row.get('mirrorOf'): continue
             own=float(fields[2]) if fields and fields[2] else None
             chosen=chosen or own is not None
             value=own if own is not None else row['scale']
@@ -230,6 +231,8 @@ elif args[0] in ('eval','reload'):
         environment=json.loads(env_path.read_text())
         environment.update(systemd=os.environ['TEST_SET_SESSION'],dbus=os.environ['TEST_SET_SESSION'])
         env_path.write_text(json.dumps(environment))
+    if args[0]=='reload' and os.environ.get('TEST_EDIT_DISPLACED'):
+        Path(os.environ['TEST_EDIT_DISPLACED']).write_text('later edit on the old inode')
     if args[0]=='reload' and os.environ.get('TEST_AFTER_RELOAD'):
         (Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').write_text(os.environ['TEST_AFTER_RELOAD'])
     # Another trial takes the state over while this one sets its displays.
@@ -2759,7 +2762,9 @@ class Omarchy46Tests(unittest.TestCase):
         ino = other.stat().st_ino
         other.replace(self.c.host_settings)
         state = self.c.wait_phase("idle")["state"]
-        self.assertIn("changed externally", state["error"])
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), settings)
         self.assertEqual(self.c.host_settings.stat().st_ino, ino)
         self.assertEqual(self.c.host_settings.read_text(), "\t\t2\tGone\n")
         self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
@@ -2826,6 +2831,109 @@ class Omarchy46Tests(unittest.TestCase):
         self.assertFalse(self.c.call("apply")["ok"])
         self.assertEqual(self.c.host_settings.read_text(), settings)
 
+    def test_reused_connector_with_a_unique_replacement_uses_its_own_row(self):
+        self.session(settings="\t\t1\tTest DP-1\n\t\t2\tPrevious\n")
+        self.c.host_settings.with_name("workspaces").write_text("0\tDP-1\tPrevious\n")
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 10})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t2\tPrevious\n")
+
+    def test_numbered_twin_history_needs_a_matching_record_on_a_reused_connector(self):
+        settings = "\t\t1\tTwin\n\t\t2\tTwin #2\n"
+        self.session(settings=settings, displays=[monitor(description="Twin")])
+        self.c.host_settings.with_name("workspaces").write_text("0\tDP-1\tPrevious\n")
+        self.assertTrue(self.c.call("patch", {"id": "desc:Twin", "changes": {"y": 20}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+
+    def test_unresolved_inactive_twins_do_not_own_gtk_or_another_displays_rows(self):
+        twins = "\t\t2\tTwin\n\t\t3\tTwin #2\n"
+        self.session(
+            settings="\t\t1\tTest DP-1\n" + twins,
+            displays=[
+                monitor("DP-1"),
+                monitor("DP-2", description="Twin", disabled=True),
+                monitor("DP-3", description="Twin", mirrorOf="DP-1"),
+            ],
+        )
+        self.assertEqual(self.c.call("status")["gtkScale"]["error"], translated(GTK_MANAGED))
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 10})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+        self.assertTrue(self.c.call("patch", {"id": "DP-2", "changes": {"disabled": False, "x": 1920}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+
+    def test_an_unrelated_position_row_can_be_kept_while_twin_gtk_authority_is_unknown(self):
+        twins = "\t\t2\tTwin #2\n"
+        self.session(
+            settings="\t0x0\t\tTest DP-1\n" + twins,
+            displays=[
+                monitor(),
+                monitor("DP-2", description="Twin", x=1920),
+                monitor("DP-3", description="Twin", disabled=True),
+            ],
+        )
+        self.assertFalse(self.c.call("gtk-scale", {"value": 1})["ok"])
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 20})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+
+    def test_stock_panel_changes_survive_reverting_another_displays_trial(self):
+        self.session(settings="", displays=[monitor(), monitor("DP-2", x=1920)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        settings = "\t\t1.5\tTest DP-2\n"
+        self.c.host_settings.write_text(settings)
+        rows = self.displays()
+        rows["DP-1"]["y"] = 45
+        rows["DP-2"]["scale"] = 1.5
+        self.c.displays.write_text(json.dumps(list(rows.values())))
+        self.assertTrue(self.c.call("revert", {"token": testing["state"]["token"]})["ok"])
+        self.assertEqual(self.c.wait_phase("idle")["state"]["error"], "")
+        rows = self.displays()
+        self.assertEqual((rows["DP-1"]["scale"], rows["DP-1"]["y"], rows["DP-2"]["scale"]), (1, 45, 1.5))
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+
+    def test_worker_finishes_receipts_without_a_later_command(self):
+        for error in ("", "reload failed"):
+            with self.subTest(error=error):
+                self.session(settings="\t\t1\tTest DP-1\n")
+                testing = self.trial([("DP-1", {"scale": 2})])
+                self.c.errors.write_text(error)
+                pidfd = os.pidfd_open(testing["state"]["workerPid"])
+                try:
+                    poll = select.poll()
+                    poll.register(pidfd, select.POLLIN)
+                    self.assertTrue(self.c.call("keep", {"token": testing["state"]["token"]})["ok"])
+                    self.assertTrue(poll.poll(10000), "worker did not exit")
+                finally:
+                    os.close(pidfd)
+                state = self.c.state_file(testing)
+                self.assertEqual((state["phase"], state["error"]), ("idle", error))
+                for receipt in ("hostReceipt", "configReceipt"):
+                    self.assertNotIn(receipt, state)
+                for file in (self.c.host_settings, self.c.config):
+                    self.assertFalse((file.parent / (".foamy-monitor-" + state["token"])).exists())
+
+    def test_editor_can_finish_writing_the_displaced_file_after_keep(self):
+        self.session(settings="\t\t1\tTest DP-1\n")
+        with self.c.host_settings.open("a") as editor:
+            testing = self.trial([("DP-1", {"scale": 2})])
+            state = self.keep(testing)["state"]
+            editor.write("edit completed after Keep\n")
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), "\t\t1\tTest DP-1\nedit completed after Keep\n")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+
+    def test_keep_reports_an_edited_displacement_with_one_translatable_path(self):
+        self.session(settings="\t\t1\tTest DP-1\n")
+        editor = self.c.directory / "editors-open-inode"
+        os.link(self.c.host_settings, editor)
+        testing = self.trial([("DP-1", {"scale": 2})], extra={"TEST_EDIT_DISPLACED": str(editor)})
+        state = self.keep(testing)["state"]
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), "later edit on the old inode")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+
     def test_oversize_trial_leaves_readable_state(self):
         self.session(config="--" + '"' * (5 << 20))
         status = self.c.call("status")
@@ -2837,6 +2945,7 @@ class Omarchy46Tests(unittest.TestCase):
         for config in (
             "if false then omarchy_monitor_panel_settings = false end",
             "local options = { omarchy_monitor_panel_settings = false }",
+            "omarchy_monitor_panel_settings = false\nhl.config({ misc = { vrr = choose() } })",
             "omarchy_monitor_panel_settings = false\nomarchy_monitor_panel_settings = true",
             "omarchy_monitor_panel_settings = false or true",
             "local x,\nomarchy_monitor_panel_settings = false",
@@ -2847,7 +2956,7 @@ class Omarchy46Tests(unittest.TestCase):
                 self.assertFalse(self.c.call("gtk-scale", {"value": 2})["ok"])
 
     def test_monitors_lua_that_turns_omarchys_choices_off_leaves_them_alone(self):
-        config = OMARCHY46_CONFIG + "omarchy_monitor_panel_settings = false\n"
+        config = OMARCHY46_CONFIG + "omarchy_monitor_panel_settings = false\nhl.config({ misc = { vrr = 2 } })\n"
         settings = "\t\t1.5\tTest DP-1\n"
         self.session(config=config, settings=settings)
         self.assertEqual(self.c.call("status")["gtkScale"], {"base": 2, "value": 2, "error": ""})

@@ -76,25 +76,22 @@ fn lua_number(text: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-/// Each connected monitor's identity by connector, as
-/// `omarchy-hyprland-monitor-identity` resolves it: the third field of the
-/// first workspaces line whose second field is the connector, else the
-/// description, else the connector; tabs and newlines become spaces. The
-/// command runs hyprctl and jq once per monitor, too much for every status
-/// poll, so this reads the same file and the outputs already in hand.
-pub fn identities(
-    live: &[Monitor],
-    workspaces: Option<&str>,
-    settings: &str,
-) -> Result<HashMap<String, String>, String> {
-    const AMBIGUOUS: &str =
-        "A monitor description matches multiple displays; use a unique description";
-    fn family(identity: &str) -> &str {
-        identity
-            .rsplit_once(" #")
-            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(identity, |(base, _)| base)
-    }
+const AMBIGUOUS: &str = "A monitor description matches multiple displays; use a unique description";
+
+fn family(identity: &str) -> &str {
+    identity
+        .rsplit_once(" #")
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(identity, |(base, _)| base)
+}
+
+// A resolved identity, or the description whose saved rows cannot be assigned.
+type Identities = HashMap<String, Result<String, String>>;
+
+/// monitor-workspaces.lua retains a connector's identity only when its
+/// description still matches. Missing assignments among twins cannot prove
+/// which saved row the running compositor associated with a physical panel.
+pub fn identities(live: &[Monitor], workspaces: Option<&str>, settings: &str) -> Identities {
     let mut descriptions = HashMap::new();
     let mut counts = HashMap::new();
     for m in live {
@@ -110,49 +107,54 @@ pub fn identities(
     // Only a connected connector's workspace record proves which twin
     // holds an identity. The loader retains that assignment across unplug.
     let mut records = HashMap::new();
+    let mut claims = HashMap::new();
+    let mut duplicates = HashSet::new();
     let mut numbered = HashSet::new();
     for line in workspaces.unwrap_or_default().lines() {
         let mut fields = line.splitn(3, '\t');
         if let (Some(block), Some(name), Some(id)) = (fields.next(), fields.next(), fields.next())
+            && !id.is_empty()
             && !block.is_empty()
             && block.bytes().all(|b| b.is_ascii_digit())
         {
             if family(id) != id && counts.contains_key(family(id)) {
                 numbered.insert(family(id));
             }
-            if descriptions.contains_key(name) && records.insert(name, id).is_some() {
-                return Err(AMBIGUOUS.into());
+            if let Some(&base) = descriptions.get(name) {
+                if id == base || family(id) == base {
+                    *claims.entry(id).or_insert(0) += 1;
+                }
+                if records.insert(name, id).is_some() {
+                    duplicates.insert(name);
+                }
             }
         }
     }
-    let mut has_saved = HashSet::new();
     for (id, _) in settings.split('\n').filter_map(saved_line) {
-        let base = family(id);
-        if counts.contains_key(base) {
-            has_saved.insert(base);
-            if id != base {
-                numbered.insert(base);
-            }
+        if id != family(id) && counts.contains_key(family(id)) {
+            numbered.insert(family(id));
         }
     }
-    let mut found = HashMap::new();
-    let mut taken = HashSet::new();
-    for (name, base) in descriptions {
-        let record = records
-            .get(name)
-            .copied()
-            .filter(|id| *id == base || family(id) == base);
-        let id = record.unwrap_or(base);
-        if has_saved.contains(base)
-            && ((record.is_none()
-                && (counts[base] > 1 || numbered.contains(base) || records.contains_key(name)))
-                || !taken.insert(id))
-        {
-            return Err(AMBIGUOUS.into());
-        }
-        found.insert(name.to_owned(), id.replace(['\t', '\n'], " "));
-    }
-    Ok(found)
+    descriptions
+        .into_iter()
+        .map(|(name, base)| {
+            let record = records
+                .get(name)
+                .copied()
+                .filter(|id| *id == base || family(id) == base);
+            let ambiguous = duplicates.contains(name)
+                || match record {
+                    Some(id) => claims[&id] > 1,
+                    None => counts[base] > 1 || numbered.contains(base),
+                };
+            let id = if ambiguous {
+                Err(base.to_owned())
+            } else {
+                Ok(record.unwrap_or(base).replace(['\t', '\n'], " "))
+            };
+            (name.to_owned(), id)
+        })
+        .collect()
 }
 
 /// Whether monitors.lua sets the global `omarchy_monitor_panel_settings =
@@ -229,6 +231,28 @@ pub fn panel_settings_off(config: &str) -> Result<bool, String> {
                     }
                 }
                 "hl" => {
+                    // The stock VRR example is a literal config call. An
+                    // expression in its place could change the global flag.
+                    if let [
+                        ".",
+                        "config",
+                        "(",
+                        "{",
+                        "misc",
+                        "=",
+                        "{",
+                        "vrr",
+                        "=",
+                        "0" | "1" | "2" | "3",
+                        "}",
+                        "}",
+                        ")",
+                        remaining @ ..,
+                    ] = rest
+                    {
+                        tail = remaining;
+                        continue;
+                    }
                     let [".", "monitor" | "env", "(", body @ ..] = rest else {
                         return Err(ambiguous());
                     };
@@ -273,7 +297,7 @@ pub struct Host {
     pub settings_stamp: Option<String>,
     pub loader: bool,
     /// Each connected monitor's identity by connector.
-    pub identities: HashMap<String, String>,
+    pub identities: Identities,
     /// `GDK_SCALE` in Omarchy's defaults, None when they set none.
     pub default_gtk: Result<Option<u64>, String>,
 }
@@ -309,7 +333,7 @@ impl Host {
             .iter()
             .filter_map(|(name, id)| {
                 saved
-                    .get(id.as_str())
+                    .get(id.as_ref().ok()?.as_str())
                     .copied()
                     .flatten()
                     .map(|_| name.as_str())
@@ -320,8 +344,13 @@ impl Host {
     /// The `GDK_SCALE` that monitor-settings.lua sets for `monitors`, when
     /// one of the enabled, unmirrored ones has a saved scale: the lowest
     /// scale among them (saved, else current), rounded, at least 1.
-    pub fn managed_gtk_scale(&self, monitors: &[Monitor]) -> Option<u64> {
+    pub fn managed_gtk_scale(&self, monitors: &[Monitor]) -> Result<Option<u64>, String> {
         let saved = self.scales();
+        let scaled_families: HashSet<_> = saved
+            .iter()
+            .filter(|(_, scale)| scale.is_some())
+            .flat_map(|(&id, _)| [id, family(id)])
+            .collect();
         let mut chosen = false;
         let mut lowest: Option<f64> = None;
         for monitor in monitors {
@@ -332,33 +361,50 @@ impl Host {
                 continue;
             }
             let name = monitor.get("name").map_or(String::new(), py::to_str);
-            let own = self
-                .identities
-                .get(&name)
-                .and_then(|identity| saved.get(identity.as_str()).copied().flatten());
+            let own = match self.identities.get(&name) {
+                Some(Ok(id)) => saved.get(id.as_str()).copied().flatten(),
+                Some(Err(base)) if scaled_families.contains(base.as_str()) => {
+                    return Err(AMBIGUOUS.into());
+                }
+                _ => None,
+            };
             chosen |= own.is_some();
             if let Some(scale) = own.or_else(|| monitor.get("scale").and_then(py::number)) {
                 lowest = Some(lowest.map_or(scale, |low: f64| low.min(scale)));
             }
         }
         // math.max(1, math.floor(lowest + 0.5)); a scale is positive.
-        lowest
+        Ok(lowest
             .filter(|_| chosen)
-            .map(|low| (low + 0.5).floor().max(1.0) as u64)
+            .map(|low| (low + 0.5).floor().max(1.0) as u64))
     }
 
     /// The saved choices without the lines of `monitors` (by connector);
     /// every other line stays as it is. None when nothing would change.
-    pub fn without(&self, monitors: &[Monitor]) -> Option<String> {
-        let settings = self.settings.as_deref()?;
-        let gone: HashSet<&str> = monitors
-            .iter()
-            .filter_map(|m| {
-                self.identities
-                    .get(&m.get("name").map_or(String::new(), py::to_str))
-            })
-            .map(String::as_str)
+    pub fn without(&self, monitors: &[Monitor]) -> Result<Option<String>, String> {
+        let Some(settings) = self.settings.as_deref() else {
+            return Ok(None);
+        };
+        let saved_families: HashSet<_> = settings
+            .split('\n')
+            .filter_map(saved_line)
+            .flat_map(|(id, _)| [id, family(id)])
             .collect();
+        let mut gone = HashSet::new();
+        for m in monitors {
+            match self
+                .identities
+                .get(&m.get("name").map_or(String::new(), py::to_str))
+            {
+                Some(Ok(id)) => {
+                    gone.insert(id.as_str());
+                }
+                Some(Err(base)) if saved_families.contains(base.as_str()) => {
+                    return Err(AMBIGUOUS.into());
+                }
+                _ => (),
+            }
+        }
         let kept: String = settings
             .split_inclusive('\n')
             .filter(|piece| {
@@ -366,7 +412,7 @@ impl Host {
                 saved_line(line).is_none_or(|(identity, _)| !gone.contains(identity))
             })
             .collect();
-        (kept != settings).then_some(kept)
+        Ok((kept != settings).then_some(kept))
     }
 
     /// A copy with other saved choices (for the state after a Keep).
@@ -397,7 +443,7 @@ mod tests {
             loader: true,
             identities: identities
                 .iter()
-                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .map(|(a, b)| ((*a).to_owned(), Ok((*b).to_owned())))
                 .collect(),
             default_gtk: Ok(Some(2)),
         }
@@ -426,11 +472,14 @@ mod tests {
             monitor(json!({"name": "HDMI-A-1", "description": ""})),
         ];
         let workspaces = "1\tDP-1\tDell U2723QE\n2\tDP-2\tDell U2723QE #2\n3\t\tGone\n";
-        let found = identities(&live, Some(workspaces), "\t\t1\tDell U2723QE\n").unwrap();
-        assert_eq!(found["DP-1"], "Dell U2723QE");
-        assert_eq!(found["DP-2"], "Dell U2723QE #2");
-        assert_eq!(found["HDMI-A-1"], "HDMI-A-1");
-        assert_eq!(identities(&live, None, "").unwrap()["DP-2"], "Dell U2723QE");
+        let found = identities(&live, Some(workspaces), "\t\t1\tDell U2723QE\n");
+        assert_eq!(found["DP-1"].as_ref().unwrap(), "Dell U2723QE");
+        assert_eq!(found["DP-2"].as_ref().unwrap(), "Dell U2723QE #2");
+        assert_eq!(found["HDMI-A-1"].as_ref().unwrap(), "HDMI-A-1");
+        assert_eq!(
+            identities(&live, None, "")["DP-2"].as_ref().unwrap_err(),
+            "Dell U2723QE"
+        );
     }
 
     #[test]
@@ -457,23 +506,34 @@ mod tests {
         let ids = [("eDP-1", "Panel"), ("DP-1", "Dell")];
         // DP-1's saved 1.5 rounds to 2; eDP-1 runs at 2 without a choice.
         assert_eq!(
-            host("\t\t1.5\tDell\n", &ids).managed_gtk_scale(&live),
+            host("\t\t1.5\tDell\n", &ids)
+                .managed_gtk_scale(&live)
+                .unwrap(),
             Some(2)
         );
         assert_eq!(
-            host("\t\t1.25\tDell\n", &ids).managed_gtk_scale(&live),
+            host("\t\t1.25\tDell\n", &ids)
+                .managed_gtk_scale(&live)
+                .unwrap(),
             Some(1)
         );
         // A later line replaces an earlier one; a line without a scale chooses none.
         assert_eq!(
-            host("\t\t1.25\tDell\n\t\t\tDell\n", &ids).managed_gtk_scale(&live),
+            host("\t\t1.25\tDell\n\t\t\tDell\n", &ids)
+                .managed_gtk_scale(&live)
+                .unwrap(),
             None
         );
         // Only connected monitors count.
-        assert_eq!(host("\t\t1\tOther\n", &ids).managed_gtk_scale(&live), None);
+        assert_eq!(
+            host("\t\t1\tOther\n", &ids)
+                .managed_gtk_scale(&live)
+                .unwrap(),
+            None
+        );
         let mut off = host("\t\t1\tDell\n", &ids);
         off.settings = None;
-        assert_eq!(off.managed_gtk_scale(&live), None);
+        assert_eq!(off.managed_gtk_scale(&live).unwrap(), None);
     }
 
     #[test]
@@ -483,9 +543,12 @@ mod tests {
         let h = host(settings, &ids);
         let dp1 = [monitor(json!({"name": "DP-1"}))];
         assert_eq!(
-            h.without(&dp1).as_deref(),
+            h.without(&dp1).unwrap().as_deref(),
             Some("unparsed line\n\t\t2\tLG\n")
         );
-        assert_eq!(h.without(&[monitor(json!({"name": "HDMI-A-1"}))]), None);
+        assert_eq!(
+            h.without(&[monitor(json!({"name": "HDMI-A-1"}))]).unwrap(),
+            None
+        );
     }
 }

@@ -46,7 +46,9 @@ Optional, for wireless casting: FluxCast (`fluxcast-git`) and FFmpeg
 **Save** starts a 15-second trial. Choose **Keep settings** to write
 `~/.config/hypr/monitors.lua`, or **Revert** (or Esc) to restore the previous
 configuration. The trial also reverts when it times out or a display is
-unplugged. Brightness, text size and cursor size apply immediately.
+unplugged. Revert reads the current display settings and restores trial fields
+that still hold the tested values. Independent edits on other displays stay
+active. Brightness, text size and cursor size apply immediately.
 
 ### Keyboard
 
@@ -107,13 +109,18 @@ the saved rows for the edited displays, then publishes monitors.lua. This
 order also applies to automatic reloads. When a saved row supplied a
 scale, Keep writes the effective numeric scale into that display's rule.
 Identical displays need distinct workspace identities before Keep can use
-their saved rows. A standalone `omarchy_monitor_panel_settings = false`
+their saved rows. Disabled and mirrored displays do not decide GTK scale.
+A replacement with a unique description gets its own identity on a reused
+connector. A standalone `omarchy_monitor_panel_settings = false`
 leaves control with monitors.lua. Omarchy 4.5 ignores leftover panel state.
 
 Keep stores the previous files in the helper's state directory as
 `monitors.lua.backup` and `omarchy-monitor-settings.backup`. Each changed
 file is exchanged with a prepared revision. Recovery checks its inode and
-contents before restoring the displaced file. If another save prevents
+contents before restoring the displaced file. The trial worker removes its
+journal after recording the result. If an editor still holds the previous
+file open for writing, its journal entry stays available for later edits.
+If another save prevents
 automatic recovery, the error gives the path of a private directory beside
 the affected file containing the retained revisions.
 

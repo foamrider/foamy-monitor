@@ -586,8 +586,19 @@ fn rule(values: &[(&str, String)]) -> String {
 }
 
 /// A runtime rule for `hyprctl eval` (connector names).
-pub fn monitor_rule(monitor: &Map<String, Value>) -> Result<String, String> {
-    Ok(rule(&rule_fields(monitor, false, &[], false)?))
+pub fn monitor_rule(
+    monitor: &Map<String, Value>,
+    before: Option<&Map<String, Value>>,
+) -> Result<Option<String>, String> {
+    let mut fields = rule_fields(monitor, false, &[], false)?;
+    if let Some(before) = before {
+        let previous = rule_fields(before, false, &[], false)?;
+        fields.retain(|entry| entry.0 == "output" || !previous.contains(entry));
+        if fields.len() == 1 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(rule(&fields)))
 }
 
 /// monitors.lua with literal rules for the `edited` monitors rewritten in

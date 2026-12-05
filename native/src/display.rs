@@ -132,7 +132,7 @@ fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
     let (settings, settings_stamp) = revision.map(|r| (r.text, r.stamp)).unzip();
     let identities = if let Some(text) = &settings {
         let workspaces = read_optional(&omarchy::workspaces_path())?;
-        omarchy::identities(live, workspaces.as_deref(), text)?
+        omarchy::identities(live, workspaces.as_deref(), text)
     } else {
         Default::default()
     };
@@ -158,7 +158,7 @@ fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
 /// Omarchy's value while its saved monitor scales set it (true), else
 /// monitors.lua's setting, else Omarchy's default, else 1 (GTK's own).
 fn gtk_scale_now(config: &str, host: &Host, monitors: &[Monitor]) -> Result<(u64, bool), String> {
-    if let Some(value) = host.managed_gtk_scale(monitors) {
+    if let Some(value) = host.managed_gtk_scale(monitors)? {
         return Ok((value, true));
     }
     let value = match lua::gtk_scale_setting(config)? {
@@ -179,7 +179,7 @@ fn keep_managed_gtk(
     draft: &[Monitor],
     after: String,
 ) -> Result<String, String> {
-    let Some(managed) = host.managed_gtk_scale(live) else {
+    let Some(managed) = host.managed_gtk_scale(live)? else {
         return Ok(after);
     };
     let connected: Vec<Monitor> = draft
@@ -188,7 +188,7 @@ fn keep_managed_gtk(
         .cloned()
         .collect();
     let left = host.with_settings(Some(settings.to_owned()));
-    if left.managed_gtk_scale(&connected).is_some() {
+    if left.managed_gtk_scale(&connected)?.is_some() {
         return Ok(after);
     }
     // If the host default is computed, an explicit literal still preserves
@@ -687,7 +687,7 @@ fn reconcile(state: &mut State, live: &[Monitor]) -> Result<(), String> {
 
 /// Enables sources before mirrors and disables outputs last, in one
 /// `hyprctl eval`.
-fn apply(list: &[Monitor]) -> Result<(), String> {
+fn apply(list: &[Monitor], previous: &[Monitor]) -> Result<(), String> {
     let mut ordered: Vec<&Monitor> = list.iter().collect();
     ordered.sort_by_key(|m| {
         (
@@ -697,8 +697,16 @@ fn apply(list: &[Monitor]) -> Result<(), String> {
     });
     let rules: Vec<String> = ordered
         .iter()
-        .map(|m| lua::monitor_rule(m))
+        .filter_map(|m| {
+            let before = previous
+                .iter()
+                .find(|row| get(row, "name") == get(m, "name"));
+            lua::monitor_rule(m, before).transpose()
+        })
         .collect::<Result<_, _>>()?;
+    if rules.is_empty() {
+        return Ok(());
+    }
     let result = run(&["hyprctl", "eval", &rules.join("; ")])?;
     if result
         .get(..5)
@@ -752,34 +760,60 @@ fn wait_verified(expected: &[Monitor], seconds: u64) -> Result<(), String> {
     Err("The display did not accept these settings".into())
 }
 
-/// Restores the snapshot on the outputs still connected; when none of them
-/// would be enabled, the built-in panel (or the first output) at 0x0, scale 1.
-fn rollback(snapshot: &[Monitor]) -> Result<(), String> {
+/// Undo only fields the trial changed and that still hold its value.
+fn rollback(
+    snapshot: &[Monitor],
+    proposed: &[Monitor],
+    unconfirmed: Option<&[Monitor]>,
+) -> Result<(), String> {
     let connected = live_monitors()?;
-    let name_of = |key: &str| {
-        connected
-            .iter()
-            .rev()
-            .find(|m| id_key(m) == key)
-            .map(|m| get(m, "name").clone())
-    };
-    let mut restore: Vec<Monitor> = Vec::new();
-    for m in snapshot {
-        if let Some(name) = name_of(&id_key(m)) {
-            let mut m = m.clone();
-            m.insert("name".into(), name);
-            restore.push(m);
+    let mut restore = Vec::new();
+    let mut previous = Vec::new();
+    let mut has_source = false;
+    for live in &connected {
+        let key = id_key(live);
+        let mut target = live.clone();
+        let mut compare = live.clone();
+        if let Some(before) = snapshot.iter().find(|m| id_key(m) == key)
+            && let Some(tried) = proposed.iter().find(|m| id_key(m) == key)
+        {
+            let edited = EDITABLE
+                .iter()
+                .any(|k| !py::same(get(before, k), get(tried, k)));
+            // Immediately after a full rule, the compositor may report a
+            // substituted mode. Only reclaim that first readback while the
+            // output still holds it; later independent changes stay live.
+            let observed = unconfirmed.and_then(|rows| rows.iter().find(|row| id_key(row) == key));
+            for k in EDITABLE {
+                let (old, wanted, now) = (get(before, k), get(tried, k), get(live, k));
+                let changed = !py::same(old, wanted);
+                let coerced = edited
+                    && observed
+                        .is_some_and(|row| py::same(get(row, k), now) && !py::same(now, wanted));
+                if (changed && py::same(now, wanted)) || coerced {
+                    target.insert(k.into(), old.clone());
+                }
+                if unconfirmed.is_some() && changed && py::same(old, now) {
+                    // Reassert the old rule when the first eval was
+                    // refused; unchanged readback does not confirm the rule.
+                    compare.insert(k.into(), wanted.clone());
+                }
+            }
+        }
+        if py::truthy(get(&target, "mirrorOf"))
+            && !connected
+                .iter()
+                .any(|m| get(m, "name") == get(&target, "mirrorOf"))
+        {
+            target.insert("mirrorOf".into(), "".into());
+        }
+        has_source |= enabled(&target);
+        if target != compare {
+            previous.push(compare);
+            restore.push(target);
         }
     }
-    // A disconnected source must not leave the remaining monitor disabled/mirrored.
-    let available: Vec<Value> = restore.iter().map(|m| get(m, "name").clone()).collect();
-    for m in &mut restore {
-        let mirror = get(m, "mirrorOf").clone();
-        if !available.iter().any(|name| py::eq(name, &mirror)) {
-            m.insert("mirrorOf".into(), "".into());
-        }
-    }
-    if !restore.iter().any(|m| !py::truthy(get(m, "disabled"))) {
+    if !has_source {
         let internal = |m: &&Monitor| {
             let name = py::to_str(get(m, "name"));
             ["eDP-", "LVDS-", "DSI-"]
@@ -801,8 +835,12 @@ fn rollback(snapshot: &[Monitor]) -> Result<(), String> {
             fallback.insert(key.into(), value);
         }
         restore = vec![fallback];
+        previous.clear();
     }
-    apply(&restore)?;
+    if restore.is_empty() {
+        return Ok(());
+    }
+    apply(&restore, &previous)?;
     wait_verified(&restore, 4)
 }
 
@@ -1102,9 +1140,9 @@ impl SavedFile {
             .prepare(&before, after)
             .map_err(|e| e.to_string())?;
         if let Err(error) = record_trial(store, token, vec![(key, receipt.clone().into())]) {
-            exchange
-                .cleanup(&receipt, &before.stamp)
-                .map_err(|e| e.to_string())?;
+            if exchange.cleanup(&receipt, &before.stamp).is_err() {
+                return Err(exchange.conflict());
+            }
             return Err(error);
         }
         Ok(Self { exchange, receipt })
@@ -1155,7 +1193,6 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         return Ok(());
     }
     let snapshot = monitors(get(&state, "snapshot"), "The trial's snapshot")?;
-    let proposed = monitors(get(&state, "draft"), "The trial's draft")?;
     let mut plan = Trial::of(&state);
     let Trial {
         config_before,
@@ -1166,6 +1203,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         monitor_changes,
         ..
     } = &plan;
+    let proposed = plan.proposed.as_ref().map_err(Clone::clone)?;
     let monitor_changes = *monitor_changes;
     let gtk_changed = plan.gtk_changed();
     let config = config_path();
@@ -1200,10 +1238,17 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let trial = (|| -> Result<bool, String> {
+    let mut unconfirmed = None;
+    let trial = (|| -> Result<Option<(FileLock, State)>, String> {
         if monitor_changes {
-            apply(&proposed)?;
-            wait_verified(&proposed, 4)?;
+            unconfirmed = Some(Vec::new());
+            apply(proposed, &[])?;
+            let first = live_monitors()?;
+            if !verify(proposed, &first)? {
+                unconfirmed = Some(first);
+                wait_verified(proposed, 4)?;
+            }
+            unconfirmed = None;
         }
         if gtk_changed {
             // Runtime-only until Keep. Read again just before the claim: a
@@ -1255,7 +1300,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             if Instant::now() >= deadline {
                 break;
             }
-            wait_verified(&proposed, 1)?;
+            wait_verified(proposed, 1)?;
             check_host(config_before, &live_monitors()?, get(&initial, "hostGuard"))?;
             {
                 let _lock = store.lock("state.lock")?;
@@ -1307,7 +1352,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             if !errors.is_empty() {
                 return Err(errors);
             }
-            wait_verified(&proposed, 4)?;
+            wait_verified(proposed, 4)?;
             check_host(
                 &read_text(&config)?,
                 &live_monitors()?,
@@ -1328,8 +1373,8 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             let _lock = store.lock("state.lock")?;
             let mut state = store.read()?;
             state.insert("phase".into(), "idle".into());
-            state.insert("base".into(), to_value(&proposed));
-            state.insert("draft".into(), to_value(&proposed));
+            state.insert("base".into(), to_value(proposed));
+            state.insert("draft".into(), to_value(proposed));
             clear_error(&mut state);
             state.insert("deadline".into(), 0.into());
             state.remove("gtkEnvironmentStep");
@@ -1342,15 +1387,16 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
                 );
             }
             store.write(&mut state)?;
-            return Ok(true);
+            return Ok(Some((_lock, state)));
         }
-        Ok(false)
+        Ok(None)
     })();
     let mut reason = match trial {
-        Ok(true) => return Ok(()),
-        Ok(false) => String::new(),
+        Ok(Some((_lock, mut state))) => return cleanup_idle(store, &mut state),
+        Ok(None) => String::new(),
         Err(error) => error,
     };
+    plan.unconfirmed = unconfirmed;
     if let Some(before) = session_before {
         plan.environment_before = before;
     }
@@ -1394,11 +1440,14 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     }
     saved.retain_conflicts(&mut state);
     end_trial(&mut state, &plan, &snapshot, &reason, &problems, pending);
-    store.write(&mut state)
+    store.write(&mut state)?;
+    cleanup_idle(store, &mut state)
 }
 
 /// What a trial changed and how to undo it, from its state.
 struct Trial {
+    proposed: Result<Vec<Monitor>, String>,
+    unconfirmed: Option<Vec<Monitor>>,
     config_before: String,
     config_after: String,
     /// Omarchy settings with the edited displays removed, when Keep changes them.
@@ -1422,6 +1471,8 @@ impl Trial {
             .cloned()
             .unwrap_or_default();
         let mut trial = Trial {
+            proposed: monitors(get(state, "draft"), "The trial's draft"),
+            unconfirmed: None,
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
             host_settings: get(state, "hostSettingsAfter").as_str().map(str::to_owned),
@@ -1480,7 +1531,7 @@ fn revert(
         match file.exchange.restore(&file.receipt) {
             Ok(restored) => reload |= restored,
             Err(error) => {
-                problems.push(error);
+                file.exchange.report(error, problems);
                 // Preserve every displaced revision for manual recovery.
                 file.receipt.clear();
             }
@@ -1491,7 +1542,11 @@ fn revert(
     }
     // A failed config restore or reload must not leave the live trial applied.
     if trial.monitor_changes
-        && let Err(error) = rollback(snapshot)
+        && let Err(error) = trial
+            .proposed
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|proposed| rollback(snapshot, proposed, trial.unconfirmed.as_deref()))
     {
         problems.push(format!("Could not restore displays: {error}"));
     }
@@ -1943,6 +1998,42 @@ impl From<String> for ActionError {
 /// The error parts that the end of a trial leaves (see end_trial).
 const ERROR_KEYS: [&str; 3] = ["error", "errorReason", "errorProblems"];
 
+fn cleanup_idle(store: &Store, state: &mut State) -> Result<(), String> {
+    // The idle state commits the result first. Cleanup can be resumed after
+    // a crash. A changed displacement is left at the reported journal path.
+    if !active(state) && (state.contains_key("configReceipt") || state.contains_key("hostReceipt"))
+    {
+        let saved = SavedFiles::recover(state)?;
+        let mut problems: Vec<String> = get(state, "errorProblems")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect();
+        for (file, key) in [(saved.config, "configStamp"), (saved.host, "settingsStamp")] {
+            if let Some(file) = file
+                && let Err(e) = file
+                    .exchange
+                    .cleanup(&file.receipt, get(state, key).as_str().unwrap_or_default())
+            {
+                file.exchange.report(e, &mut problems);
+                state.insert("errorUnseen".into(), true.into());
+            }
+        }
+        if !problems.is_empty() {
+            let reason = get(state, "errorReason")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            set_error(state, &reason, &problems);
+        }
+        state.remove("configReceipt");
+        state.remove("hostReceipt");
+        store.write(state)?;
+    }
+    Ok(())
+}
+
 fn command(store: &Store, action: &str, request: &Value) -> Result<Value, ActionError> {
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
@@ -1953,38 +2044,7 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, Action
     } else {
         finish_compositor(store, &mut state)?
     };
-    // The idle state commits the result first. Cleanup can be resumed after
-    // a crash. A changed displacement is left at the reported journal path.
-    if !active(&state) && (state.contains_key("configReceipt") || state.contains_key("hostReceipt"))
-    {
-        let saved = SavedFiles::recover(&state)?;
-        let mut problems: Vec<String> = get(&state, "errorProblems")
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s.as_str().map(str::to_owned))
-            .collect();
-        for (file, key) in [(saved.config, "configStamp"), (saved.host, "settingsStamp")] {
-            if let Some(file) = file
-                && let Err(e) = file
-                    .exchange
-                    .cleanup(&file.receipt, get(&state, key).as_str().unwrap_or_default())
-            {
-                problems.push(format!("{} ({e})", file.exchange.conflict()));
-                state.insert("errorUnseen".into(), true.into());
-            }
-        }
-        if !problems.is_empty() {
-            let reason = get(&state, "errorReason")
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            set_error(&mut state, &reason, &problems);
-        }
-        state.remove("configReceipt");
-        state.remove("hostReceipt");
-        store.write(&mut state)?;
-    }
+    cleanup_idle(store, &mut state)?;
     let unseen = state.contains_key("errorUnseen");
     let shown = (state != read || unseen).then(|| Value::Object(shown_state(&state)));
     match act(store, state, action, request, retry) {
@@ -2168,18 +2228,24 @@ fn act(
             // The record of an earlier trial, kept when the worker does not start.
             let earlier = state.get("gtkCompositor").cloned();
             let host = host?;
+            let scaled = host.scaled_connectors();
             let mut after = if edited.is_empty() {
                 before.clone()
             } else {
-                lua::update_config(&before, &edited, &draft, &base, &host.scaled_connectors())?
+                lua::update_config(&before, &edited, &draft, &base, &scaled)?
             };
             // Omarchy's saved choices for the displays this trial saves lose
             // their lines at Keep, or they would win over monitors.lua.
             let host_settings = if edited.is_empty() {
                 None
             } else {
-                let removed = host.without(&edited);
-                if let Some(settings) = &removed {
+                let removed = host.without(&edited)?;
+                // Removing a position-only row cannot remove GTK authority.
+                if let Some(settings) = &removed
+                    && edited
+                        .iter()
+                        .any(|m| get(m, "name").as_str().is_some_and(|n| scaled.contains(n)))
+                {
                     after = keep_managed_gtk(&host, settings, &live, &draft, after)?;
                 }
                 removed

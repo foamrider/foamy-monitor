@@ -92,6 +92,24 @@ fn same_file(left: &Path, right: &Path) -> io::Result<bool> {
     Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
 }
 
+#[derive(Debug)]
+pub enum JournalError {
+    Changed,
+    Io(io::Error),
+}
+
+impl From<io::Error> for JournalError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rustix::io::Errno> for JournalError {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
+
 pub struct Exchange {
     path: PathBuf,
     dir: PathBuf,
@@ -148,6 +166,13 @@ impl Exchange {
         }
     }
 
+    pub fn report(&self, error: JournalError, problems: &mut Vec<String>) {
+        if let JournalError::Io(error) = error {
+            problems.push(error.to_string());
+        }
+        problems.push(self.conflict());
+    }
+
     pub fn conflict(&self) -> String {
         format!(
             "Configuration changed externally; its backup is in {}",
@@ -155,12 +180,15 @@ impl Exchange {
         )
     }
 
-    pub fn restore(&self, receipt: &str) -> Result<bool, String> {
-        self.restore_inner(receipt)
-            .map_err(|error| format!("{} ({error})", self.conflict()))
+    pub fn restore(&self, receipt: &str) -> Result<bool, JournalError> {
+        self.restore_inner(receipt, || Ok(()))
     }
 
-    fn restore_inner(&self, receipt: &str) -> io::Result<bool> {
+    fn restore_inner(
+        &self,
+        receipt: &str,
+        after_repair: impl FnOnce() -> io::Result<()>,
+    ) -> Result<bool, JournalError> {
         let (dir, stamp) = self.journal(receipt)?;
         let ours = dir.entry("ours");
         let swap = dir.entry("swap");
@@ -176,7 +204,7 @@ impl Exchange {
                     return Ok(true);
                 }
             }
-            return Err(io::Error::other("live entry changed type"));
+            return Err(JournalError::Changed);
         }
         let undo = dir.entry("undo");
         match fs::hard_link(&swap, &undo) {
@@ -185,7 +213,7 @@ impl Exchange {
         }
         if same_file(&undo, &swap)? {
             if !Revision::read(&self.path).is_ok_and(|live| live.stamp == stamp) {
-                return Err(io::Error::other("live revision changed"));
+                return Err(JournalError::Changed);
             }
             // Retain the actual displaced entry even if it changed after our
             // read. An interrupted rollback can see which side owns it.
@@ -194,44 +222,87 @@ impl Exchange {
         if Revision::read(&undo).is_ok_and(|displaced| displaced.stamp == stamp) {
             return Ok(true);
         }
-        // A save won the race with the rollback exchange. Restore it only
-        // while the live name is still ours to vacate. Retain all candidates
-        // if a third writer wins the name during this repair.
+        // Older helpers could die after withdrawing the live name. Finish
+        // that journal without replacing any file another writer installed.
         let captured = dir.entry("withdrawn");
-        if fs::symlink_metadata(&captured).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            if !same_file(&self.path, &swap)? {
-                return Err(io::Error::other("another save arrived during recovery"));
+        match fs::symlink_metadata(&captured) {
+            Ok(_) => {
+                let latest = if same_file(&captured, &swap)? {
+                    &undo
+                } else {
+                    &captured
+                };
+                match fs::hard_link(latest, &self.path) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    result => result?,
+                }
             }
-            renameat_with(CWD, &self.path, CWD, &captured, RenameFlags::NOREPLACE)?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Pin the competing save, then exchange it onto the live
+                // name. If another save raced that repair, the exchange
+                // captured it; return it only while our repair is live.
+                let repair = dir.entry("repair");
+                match fs::hard_link(&undo, &repair) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    result => result?,
+                }
+                if same_file(&repair, &undo)? && same_file(&self.path, &swap)? {
+                    renameat_with(CWD, &repair, CWD, &self.path, RenameFlags::EXCHANGE)?;
+                    after_repair()?;
+                }
+                if !same_file(&repair, &swap)?
+                    && !same_file(&repair, &undo)?
+                    && same_file(&self.path, &undo)?
+                {
+                    renameat_with(CWD, &repair, CWD, &self.path, RenameFlags::EXCHANGE)?;
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        let latest = if same_file(&captured, &swap)? {
-            &undo
-        } else {
-            &captured
-        };
-        match fs::hard_link(latest, &self.path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            result => result?,
-        }
-        Err(io::Error::other("another save arrived during recovery"))
+        Err(JournalError::Changed)
     }
 
     // Only our fixed names in the private, trial-specific directory.
-    pub fn cleanup(&self, receipt: &str, before_stamp: &str) -> io::Result<()> {
+    pub fn cleanup(&self, receipt: &str, before_stamp: &str) -> Result<(), JournalError> {
+        let parent = File::open(self.dir.parent().expect("journal has a parent"))?;
         let dir = match self.journal(receipt) {
             Ok((dir, _)) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            // A previous cleanup may have removed the journal just before
+            // it died. Persist that removal before forgetting the receipt.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(parent.sync_all()?),
+            Err(e) => return Err(e.into()),
         };
         let swap = dir.entry("swap");
-        // An editor may still hold the old inode open after publication.
-        // Retain an edited displacement unless it is already the live file.
-        if fs::symlink_metadata(&swap).is_ok()
+        // The old live inode can still have a writable descriptor. A read
+        // lease excludes those writers until unlink; keep the journal if we
+        // cannot prove the displaced revision is safe to discard.
+        let mut lease = None;
+        let swap_present = match fs::symlink_metadata(&swap) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if swap_present
             && !same_file(&swap, &dir.entry("ours"))?
             && !same_file(&swap, &self.path).unwrap_or(false)
-            && !Revision::read(&swap).is_ok_and(|r| r.stamp == before_stamp)
         {
-            return Err(io::Error::other(self.conflict()));
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(&swap)?;
+            // Linux asm-generic/fcntl.h, used on both shipped architectures.
+            // Lease-break notifications use SIGURG (ignored by default) on
+            // this descriptor only. Closing it releases any waiting opener.
+            const F_SETSIG: libc::c_int = 10;
+            // SAFETY: both fcntl operations take an integer and a live fd.
+            let leased = unsafe {
+                libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) != -1
+                    && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) != -1
+            };
+            if !leased || !Revision::read(&swap).is_ok_and(|r| r.stamp == before_stamp) {
+                return Err(JournalError::Changed);
+            }
+            lease = Some(file);
         }
         for name in ["withdrawn", "undo", "swap", "ours"] {
             match fs::remove_file(dir.entry(name)) {
@@ -239,10 +310,14 @@ impl Exchange {
                 result => result?,
             }
         }
+        drop(lease);
+        dir.0.sync_all()?;
         match fs::remove_dir(&self.dir) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
-        }
+        }?;
+        parent.sync_all()?;
+        Ok(())
     }
 }
 
@@ -315,6 +390,81 @@ mod tests {
         assert_eq!(
             fs::read_to_string(exchange.dir.join("swap")).unwrap(),
             "previous"
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn recovery_returns_a_newer_save_displaced_by_the_repair() {
+        let temp = std::env::temp_dir().join(crate::display::token().unwrap());
+        DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        let path = temp.join("settings");
+        fs::write(&path, "previous").unwrap();
+        let before = Revision::read(&path).unwrap();
+        let exchange = Exchange::new(path.clone(), &crate::display::token().unwrap()).unwrap();
+        let receipt = exchange.prepare(&before, "trial").unwrap();
+        exchange
+            .publish(&receipt, &before.stamp, "changed")
+            .unwrap();
+        // Crash after the repair exchanged one external save onto the live
+        // name and displaced a still newer one into its pinned journal.
+        let undo = exchange.dir.join("undo");
+        fs::write(&undo, "second").unwrap();
+        let repair = exchange.dir.join("repair");
+        fs::hard_link(&undo, &repair).unwrap();
+        let writer = temp.join("another");
+        fs::write(&writer, "third").unwrap();
+        fs::rename(writer, &path).unwrap();
+        renameat_with(CWD, &repair, CWD, &path, RenameFlags::EXCHANGE).unwrap();
+        assert!(exchange.restore(&receipt).is_err());
+        assert!(exchange.restore(&receipt).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+        assert_eq!(fs::read_to_string(&undo).unwrap(), "second");
+        assert_eq!(
+            fs::read_to_string(exchange.dir.join("swap")).unwrap(),
+            "previous"
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn a_stock_save_sees_the_full_file_if_rollback_repair_is_interrupted() {
+        let temp = std::env::temp_dir().join(crate::display::token().unwrap());
+        DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        let path = temp.join("settings");
+        fs::write(&path, "previous\n").unwrap();
+        let before = Revision::read(&path).unwrap();
+        let exchange = Exchange::new(path.clone(), &crate::display::token().unwrap()).unwrap();
+        let receipt = exchange.prepare(&before, "trial\n").unwrap();
+        exchange
+            .publish(&receipt, &before.stamp, "changed")
+            .unwrap();
+
+        // The rollback exchange displaced a stock save instead of the trial.
+        let undo = exchange.dir.join("undo");
+        fs::hard_link(exchange.dir.join("swap"), &undo).unwrap();
+        let next = temp.join("stock.tmp");
+        fs::write(&next, "later\n").unwrap();
+        fs::rename(&next, &path).unwrap();
+        renameat_with(CWD, &undo, CWD, &path, RenameFlags::EXCHANGE).unwrap();
+        let result = exchange.restore_inner(&receipt, || Err(io::ErrorKind::Interrupted.into()));
+        assert!(
+            matches!(result, Err(JournalError::Io(e)) if e.kind() == io::ErrorKind::Interrupted)
+        );
+
+        // omarchy-hyprland-monitor-persist touches, reads, then renames.
+        File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&next, format!("{text}new row\n")).unwrap();
+        fs::rename(next, &path).unwrap();
+        assert!(exchange.restore(&receipt).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "later\nnew row\n");
+        assert_eq!(
+            fs::read_to_string(exchange.dir.join("swap")).unwrap(),
+            "previous\n"
         );
         fs::remove_dir_all(temp).unwrap();
     }
