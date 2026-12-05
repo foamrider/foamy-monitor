@@ -11,7 +11,7 @@ casting for the Omarchy bar.
 omarchy plugin add https://github.com/foamrider/foamy-monitor.git --enable
 ```
 
-Requires Omarchy 4.5. It replaces the stock Display widget (`omarchy.monitor`), so use one display
+Requires Omarchy 4.5 or 4.6. It replaces the stock Display widget (`omarchy.monitor`), so use one display
 plugin at a time and disable any older local replacement.
 
 Requires Hyprland, `gsettings` (cursor size) and Omarchy's
@@ -100,15 +100,22 @@ keeps `scale = omarchy_monitor_scale`, so `omarchy hyprland monitor scaling`
 and the stock scale buttons still reach it; a scale you pick in this panel is
 saved as a number for that display.
 
-On Omarchy 4.6, Omarchy saves its own display choices for each monitor in
-`~/.local/state/omarchy/monitors/settings` and applies them after
-monitors.lua on every reload and when a monitor arrives, so they would undo
-a Keep. Keep therefore removes the lines of the displays it saves from that
-file; every other line stays as written. The previous file is kept as
-`omarchy-monitor-settings.backup` in the helper's state directory, and a
-trial that reverts after Keep puts it back while it still holds what Keep
-wrote. `omarchy_monitor_panel_settings = false` in monitors.lua turns
-Omarchy's saved choices off; the plugin then leaves the file alone.
+On Omarchy 4.6 the display panel saves choices by physical monitor in
+`~/.local/state/omarchy/monitors/settings`. Hyprland applies those choices
+after monitors.lua on reload and when a monitor arrives. Keep removes just
+the saved rows for the edited displays, then publishes monitors.lua. This
+order also applies to automatic reloads. When a saved row supplied a
+scale, Keep writes the effective numeric scale into that display's rule.
+Identical displays need distinct workspace identities before Keep can use
+their saved rows. A standalone `omarchy_monitor_panel_settings = false`
+leaves control with monitors.lua. Omarchy 4.5 ignores leftover panel state.
+
+Keep stores the previous files in the helper's state directory as
+`monitors.lua.backup` and `omarchy-monitor-settings.backup`. Each changed
+file is exchanged with a prepared revision. Recovery checks its inode and
+contents before restoring the displaced file. If another save prevents
+automatic recovery, the error gives the path of a private directory beside
+the affected file containing the retained revisions.
 
 Without a GTK scale in monitors.lua, the GTK scale is Omarchy's default from
 `default/hypr/monitors.lua` (2 on Omarchy 4.6; GTK's own 1 on 4.5), so

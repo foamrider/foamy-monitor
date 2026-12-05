@@ -15,7 +15,8 @@
 //! every other line as it is. Omarchy 4.5 has neither file, so nothing here
 //! changes its behavior.
 
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
@@ -54,13 +55,11 @@ pub fn defaults_path() -> PathBuf {
 /// load() matches it: mode, position, scale, transform, identity (older
 /// lines lack the transform); the identity is not empty.
 fn saved_line(line: &str) -> Option<(&str, Option<f64>)> {
-    let fields: Vec<&str> = line.split('\t').collect();
-    match fields.as_slice() {
-        [_, _, scale, _, identity] | [_, _, scale, identity] if !identity.is_empty() => {
-            Some((identity, lua_number(scale)))
-        }
-        _ => None,
-    }
+    let mut fields = line.split('\t');
+    let scale = fields.nth(2)?;
+    let fourth = fields.next()?;
+    let id = fields.next().unwrap_or(fourth);
+    (!id.is_empty() && fields.next().is_none()).then(|| (id, lua_number(scale)))
 }
 
 /// Lua's tonumber() for the decimal numbers the persist command writes; any
@@ -83,40 +82,187 @@ fn lua_number(text: &str) -> Option<f64> {
 /// description, else the connector; tabs and newlines become spaces. The
 /// command runs hyprctl and jq once per monitor, too much for every status
 /// poll, so this reads the same file and the outputs already in hand.
-pub fn identities(live: &[Monitor], workspaces: Option<&str>) -> HashMap<String, String> {
-    let mut found = HashMap::new();
-    for monitor in live {
-        let name = monitor.get("name").map_or(String::new(), py::to_str);
-        let recorded = workspaces.and_then(|text| {
-            text.split('\n')
-                .map(|line| line.split('\t').collect::<Vec<_>>())
-                .find(|fields| fields.get(1) == Some(&name.as_str()))
-                .map(|fields| fields.get(2).copied().unwrap_or("").to_owned())
-        });
-        let description = monitor.get("description").map_or(String::new(), py::to_str);
-        let identity = [recorded.unwrap_or_default(), description, name.clone()]
-            .into_iter()
-            .find(|text| !text.is_empty())
-            .unwrap_or_default()
-            .replace(['\t', '\n'], " ");
-        found.insert(name, identity);
+pub fn identities(
+    live: &[Monitor],
+    workspaces: Option<&str>,
+    settings: &str,
+) -> Result<HashMap<String, String>, String> {
+    const AMBIGUOUS: &str =
+        "A monitor description matches multiple displays; use a unique description";
+    fn family(identity: &str) -> &str {
+        identity
+            .rsplit_once(" #")
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(identity, |(base, _)| base)
     }
-    found
+    let mut descriptions = HashMap::new();
+    let mut counts = HashMap::new();
+    for m in live {
+        let name = m.get("name").and_then(Value::as_str).unwrap_or_default();
+        let base = m
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name);
+        descriptions.insert(name, base);
+        *counts.entry(base).or_insert(0) += 1;
+    }
+    // Only a connected connector's workspace record proves which twin
+    // holds an identity. The loader retains that assignment across unplug.
+    let mut records = HashMap::new();
+    let mut numbered = HashSet::new();
+    for line in workspaces.unwrap_or_default().lines() {
+        let mut fields = line.splitn(3, '\t');
+        if let (Some(block), Some(name), Some(id)) = (fields.next(), fields.next(), fields.next())
+            && !block.is_empty()
+            && block.bytes().all(|b| b.is_ascii_digit())
+        {
+            if family(id) != id && counts.contains_key(family(id)) {
+                numbered.insert(family(id));
+            }
+            if descriptions.contains_key(name) && records.insert(name, id).is_some() {
+                return Err(AMBIGUOUS.into());
+            }
+        }
+    }
+    let mut has_saved = HashSet::new();
+    for (id, _) in settings.split('\n').filter_map(saved_line) {
+        let base = family(id);
+        if counts.contains_key(base) {
+            has_saved.insert(base);
+            if id != base {
+                numbered.insert(base);
+            }
+        }
+    }
+    let mut found = HashMap::new();
+    let mut taken = HashSet::new();
+    for (name, base) in descriptions {
+        let record = records
+            .get(name)
+            .copied()
+            .filter(|id| *id == base || family(id) == base);
+        let id = record.unwrap_or(base);
+        if has_saved.contains(base)
+            && ((record.is_none()
+                && (counts[base] > 1 || numbered.contains(base) || records.contains_key(name)))
+                || !taken.insert(id))
+        {
+            return Err(AMBIGUOUS.into());
+        }
+        found.insert(name.to_owned(), id.replace(['\t', '\n'], " "));
+    }
+    Ok(found)
 }
 
 /// Whether monitors.lua sets the global `omarchy_monitor_panel_settings =
 /// false` (a `local` of that name does not reach monitor-settings.lua).
-pub fn panel_settings_off(config: &str) -> bool {
+pub fn panel_settings_off(config: &str) -> Result<bool, String> {
     let tokens = lua::code_tokens(config);
-    let texts: Vec<&str> = tokens.iter().map(|t| t.text).collect();
-    texts.windows(3).enumerate().any(|(i, w)| {
-        let global = match i.checked_sub(1).map(|p| texts[p]) {
-            Some("local") => false,
-            Some(".") => i >= 2 && texts[i - 2] == "_G",
-            _ => true,
-        };
-        w == [PANEL_SETTINGS, "=", "false"] && global
-    })
+    let words: Vec<_> = tokens.iter().map(|t| t.text).collect();
+    let ambiguous =
+        || "Conditional monitor configuration must be edited in monitors.lua".to_owned();
+    let Some(at) = words.iter().position(|w| *w == PANEL_SETTINGS) else {
+        if words
+            .iter()
+            .any(|w| w.contains(PANEL_SETTINGS) || matches!(*w, "_G" | "_ENV" | "rawset"))
+        {
+            return Err(ambiguous());
+        }
+        return Ok(false);
+    };
+    // Accept a single complete, unconditional directive. A table field, a
+    // local, a reassignment or a longer expression cannot prove an opt-out.
+    let start = if at >= 2 && words[at - 2..at] == ["_G", "."] {
+        at - 2
+    } else {
+        at
+    };
+    let val = words.get(at + 2);
+    if words.get(at + 1) != Some(&"=")
+        || !matches!(val, Some(&"false" | &"true"))
+        || words.iter().enumerate().any(|(i, w)| {
+            (i != at && w.contains(PANEL_SETTINGS))
+                || matches!(
+                    *w,
+                    "if" | "for"
+                        | "while"
+                        | "repeat"
+                        | "function"
+                        | "do"
+                        | "goto"
+                        | "return"
+                        | "_ENV"
+                        | "rawset"
+                )
+                || (*w == "_G" && i != start)
+        })
+    {
+        return Err(ambiguous());
+    }
+    // On either side of the directive accept complete declarative
+    // statements only. Newlines alone do not end a Lua assignment.
+    let end = at + 3;
+    for slice in [&words[..start], &words[end..]] {
+        let mut tail = slice;
+        while let Some((first, rest)) = tail.split_first() {
+            tail = match *first {
+                ";" => rest,
+                "local" => {
+                    let [name, "=", value, remaining @ ..] = rest else {
+                        return Err(ambiguous());
+                    };
+                    if matches!(*name, "_G" | "hl" | "tostring") {
+                        return Err(ambiguous());
+                    }
+                    if value.starts_with(['"', '\'']) {
+                        remaining
+                    } else {
+                        let count = rest[2..]
+                            .iter()
+                            .take_while(|t| t.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                            .count();
+                        if count == 0 || rest[2..2 + count].concat().parse::<f64>().is_err() {
+                            return Err(ambiguous());
+                        }
+                        &rest[2 + count..]
+                    }
+                }
+                "hl" => {
+                    let [".", "monitor" | "env", "(", body @ ..] = rest else {
+                        return Err(ambiguous());
+                    };
+                    let mut depth = 1;
+                    let mut end = None;
+                    for (i, word) in body.iter().enumerate() {
+                        match *word {
+                            "(" if i > 0 && body[i - 1] == "tostring" => depth += 1,
+                            "(" => return Err(ambiguous()),
+                            ")" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = Some(i + 1);
+                                    break;
+                                }
+                            }
+                            // A literal table or string can also call a Lua
+                            // function without parentheses.
+                            word if (word == "{" || word.starts_with(['"', '\'']))
+                                && i > 0
+                                && !matches!(body[i - 1], "=" | "," | ";" | "{" | "[" | "(") =>
+                            {
+                                return Err(ambiguous());
+                            }
+                            _ => (),
+                        }
+                    }
+                    &body[end.ok_or_else(ambiguous)?..]
+                }
+                _ => return Err(ambiguous()),
+            };
+        }
+    }
+    Ok(val == Some(&"false"))
 }
 
 /// What Omarchy's monitor files add to monitors.lua on this host.
@@ -124,23 +270,58 @@ pub struct Host {
     /// The saved choices; None without the file, or when monitors.lua turns
     /// them off.
     pub settings: Option<String>,
+    pub settings_stamp: Option<String>,
+    pub loader: bool,
     /// Each connected monitor's identity by connector.
     pub identities: HashMap<String, String>,
     /// `GDK_SCALE` in Omarchy's defaults, None when they set none.
-    pub default_gtk: Option<u64>,
+    pub default_gtk: Result<Option<u64>, String>,
 }
 
 impl Host {
+    pub fn guard(&self, settings: Option<&str>) -> String {
+        let mut hash = Sha256::new();
+        hash.update(format!(
+            "{:?}:{}:{}",
+            self.default_gtk,
+            self.loader,
+            settings.is_some()
+        ));
+        let sorted: BTreeMap<_, _> = self.identities.iter().collect();
+        hash.update(serde_json::to_vec(&sorted).expect("string map serializes"));
+        hash.update(settings.unwrap_or_default().as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    fn scales(&self) -> HashMap<&str, Option<f64>> {
+        // The last record wins, including a later record with no scale.
+        self.settings
+            .as_deref()
+            .unwrap_or_default()
+            .split('\n')
+            .filter_map(saved_line)
+            .collect()
+    }
+
+    pub fn scaled_connectors(&self) -> HashSet<&str> {
+        let saved = self.scales();
+        self.identities
+            .iter()
+            .filter_map(|(name, id)| {
+                saved
+                    .get(id.as_str())
+                    .copied()
+                    .flatten()
+                    .map(|_| name.as_str())
+            })
+            .collect()
+    }
+
     /// The `GDK_SCALE` that monitor-settings.lua sets for `monitors`, when
     /// one of the enabled, unmirrored ones has a saved scale: the lowest
     /// scale among them (saved, else current), rounded, at least 1.
     pub fn managed_gtk_scale(&self, monitors: &[Monitor]) -> Option<u64> {
-        let settings = self.settings.as_deref()?;
-        // A later line for the same identity replaces an earlier one.
-        let mut saved: HashMap<&str, Option<f64>> = HashMap::new();
-        for (identity, scale) in settings.split('\n').filter_map(saved_line) {
-            saved.insert(identity, scale);
-        }
+        let saved = self.scales();
         let mut chosen = false;
         let mut lowest: Option<f64> = None;
         for monitor in monitors {
@@ -192,8 +373,10 @@ impl Host {
     pub fn with_settings(&self, settings: Option<String>) -> Host {
         Host {
             settings,
+            settings_stamp: None,
+            loader: self.loader,
             identities: self.identities.clone(),
-            default_gtk: self.default_gtk,
+            default_gtk: self.default_gtk.clone(),
         }
     }
 }
@@ -210,11 +393,13 @@ mod tests {
     fn host(settings: &str, identities: &[(&str, &str)]) -> Host {
         Host {
             settings: Some(settings.to_owned()),
+            settings_stamp: None,
+            loader: true,
             identities: identities
                 .iter()
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
-            default_gtk: Some(2),
+            default_gtk: Ok(Some(2)),
         }
     }
 
@@ -241,21 +426,17 @@ mod tests {
             monitor(json!({"name": "HDMI-A-1", "description": ""})),
         ];
         let workspaces = "1\tDP-1\tDell U2723QE\n2\tDP-2\tDell U2723QE #2\n3\t\tGone\n";
-        let found = identities(&live, Some(workspaces));
+        let found = identities(&live, Some(workspaces), "\t\t1\tDell U2723QE\n").unwrap();
         assert_eq!(found["DP-1"], "Dell U2723QE");
         assert_eq!(found["DP-2"], "Dell U2723QE #2");
         assert_eq!(found["HDMI-A-1"], "HDMI-A-1");
-        assert_eq!(identities(&live, None)["DP-2"], "Dell U2723QE");
+        assert_eq!(identities(&live, None, "").unwrap()["DP-2"], "Dell U2723QE");
     }
 
     #[test]
     fn panel_settings_off_needs_the_global_false() {
-        assert!(panel_settings_off(
-            "omarchy_monitor_panel_settings = false\n"
-        ));
-        assert!(panel_settings_off(
-            "_G.omarchy_monitor_panel_settings = false"
-        ));
+        assert!(panel_settings_off("omarchy_monitor_panel_settings = false\n").unwrap());
+        assert!(panel_settings_off("_G.omarchy_monitor_panel_settings = false").unwrap());
         for on in [
             "",
             "-- omarchy_monitor_panel_settings = false",
@@ -263,7 +444,7 @@ mod tests {
             "omarchy_monitor_panel_settings = true",
             "x = omarchy_monitor_panel_settings == false",
         ] {
-            assert!(!panel_settings_off(on), "{on}");
+            assert!(panel_settings_off(on) != Ok(true), "{on}");
         }
     }
 

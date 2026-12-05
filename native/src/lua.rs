@@ -599,13 +599,16 @@ pub fn update_config(
     edited: &[Map<String, Value>],
     all: &[Map<String, Value>],
     base: &[Map<String, Value>],
+    scaled_connectors: &HashSet<&str>,
 ) -> Result<String, String> {
     let all = if all.is_empty() { edited } else { all };
     let (has_local, local_scale) = monitor_scale_local(source);
     let follows_local =
         |monitor: &Map<String, Value>, existing: Option<&str>| -> Result<bool, String> {
             // Keep a display on Omarchy's scale knob unless this save changes its scale.
-            if !has_local {
+            if !has_local
+                || scaled_connectors.contains(field(monitor, "name").as_str().unwrap_or_default())
+            {
                 return Ok(false);
             }
             if let Some(knob) = local_scale {
@@ -885,6 +888,7 @@ mod tests {
             std::slice::from_ref(&dp),
             std::slice::from_ref(&dp),
             &[],
+            &HashSet::new(),
         )
         .unwrap();
         assert_eq!(

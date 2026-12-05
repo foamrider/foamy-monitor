@@ -73,19 +73,14 @@
 //!   unmirrored display has a saved scale there, the GTK scale is
 //!   Omarchy's (the lowest scale, rounded, at least 1), `gtkScale.error` is
 //!   "GTK scale follows the display scales that Omarchy saved" and a GTK
-//!   change is refused. `apply` records the file without the lines of the
-//!   edited displays (by identity: the workspaces file's name for the
-//!   connector, else the description, else the connector) as
-//!   `hostSettingsBefore`/`hostSettingsAfter` (not shown in replies), and,
-//!   when that removes the last saved scale that set the GTK scale and the
-//!   GTK scale would change, adds that value to `configAfter`. Keep refuses
-//!   ("Omarchy's saved display settings changed during the test; try
-//!   again") a file that no longer holds `hostSettingsBefore`, and after
-//!   writing monitors.lua writes `omarchy-monitor-settings.backup` (0600)
-//!   and the file (atomic, its mode kept) before the reload. A revert (and
-//!   a recovery, while the file holds `hostSettingsAfter`) puts it back
-//!   while it holds what Keep wrote, else reports "Configuration changed
-//!   externally; its backup is in …"; one reload follows both restores.
+//!   change is refused. Apply records the edited displays' remaining panel
+//!   settings and fingerprints the configuration and host inputs. Keep
+//!   exchanges panel settings first, then monitors.lua, so an automatic
+//!   reload sees both. Each displaced inode stays in a private journal until
+//!   the outcome is recorded. Rollback and dead-worker recovery use the
+//!   recorded receipt and pinned inode to distinguish external saves, even
+//!   those with identical text. Conflicts retain the displaced revisions.
+//!   Without the loader, leftover panel state is ignored (Omarchy 4.5).
 //! - The session's `GDK_SCALE` is read from `busctl --user --json=short
 //!   get-property org.freedesktop.systemd1 /org/freedesktop/systemd1
 //!   org.freedesktop.systemd1.Manager Environment` (`{"type":"as",
@@ -157,8 +152,8 @@
 //! - A worker that died without reverting (SIGKILL, a crash): every action
 //!   first checks an active trial's `workerPid`. When /proc no longer shows
 //!   that pid running `worker --token <token>` and `trial.lock` is free,
-//!   the action runs the revert itself (monitors.lua only while it holds
-//!   `configAfter`, the GTK scale on the same terms as above), goes idle
+//!   the action runs the revert itself (files using their exchange receipts,
+//!   the GTK scale on the same terms as above), goes idle
 //!   with the reason "The display test stopped
 //!   unexpectedly. The previous settings were restored." (with problems:
 //!   "The display test stopped unexpectedly." and the problems) and
@@ -220,6 +215,7 @@ use foamy_helper::json::{self, Failure};
 use serde_json::{Value, json};
 
 mod display;
+mod exchange;
 mod fluxcast;
 mod lua;
 mod omarchy;

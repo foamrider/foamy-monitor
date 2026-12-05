@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +19,7 @@ use rustix::rand::GetRandomFlags;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::exchange::{Exchange, Revision};
 use crate::lua;
 use crate::omarchy::{self, Host};
 use crate::py;
@@ -54,12 +55,13 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the old helper did not have: tool output, files read, a request.
 const TOOL_OUTPUT: usize = 8 << 20;
-const FILE_LIMIT: u64 = 16 << 20;
+const FILE_LIMIT: u64 = crate::exchange::LIMIT;
 const REQUEST_LIMIT: usize = 1 << 20;
 const TRIAL: Duration = Duration::from_secs(15);
 /// Omarchy's saved monitor choices before a Keep removed some (see omarchy).
 const HOST_BACKUP: &str = "omarchy-monitor-settings.backup";
 const GTK_MANAGED: &str = "GTK scale follows the display scales that Omarchy saved";
+const CONFIG_CHANGED: &str = "monitors.lua changed during the test; try again";
 const HOST_CHANGED: &str = "Omarchy's saved display settings changed during the test; try again";
 const POLL: Duration = Duration::from_millis(150);
 
@@ -113,21 +115,39 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
 /// What Omarchy's own monitor files add to `config` (monitors.lua's text)
 /// for the outputs `live` (see omarchy).
 fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
-    let settings = if omarchy::panel_settings_off(config) {
-        None
+    let defaults = omarchy::defaults_path();
+    let loader = defaults
+        .with_file_name("monitor-settings.lua")
+        .try_exists()
+        .map_err(|e| e.to_string())?;
+    let revision = if loader && !omarchy::panel_settings_off(config)? {
+        match Revision::read(&omarchy::settings_path()) {
+            Ok(revision) => Some(revision),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        }
     } else {
-        read_optional(&omarchy::settings_path())?
+        None
     };
-    let identities = if settings.is_some() {
-        omarchy::identities(live, read_optional(&omarchy::workspaces_path())?.as_deref())
+    let (settings, settings_stamp) = revision.map(|r| (r.text, r.stamp)).unzip();
+    let identities = if let Some(text) = &settings {
+        let workspaces = read_optional(&omarchy::workspaces_path())?;
+        omarchy::identities(live, workspaces.as_deref(), text)?
     } else {
         Default::default()
     };
-    let default_gtk = match read_optional(&omarchy::defaults_path())? {
-        Some(text) => lua::gtk_scale_setting(&text)?.map(|(value, _)| value),
-        None => None,
+    let default_gtk = if loader {
+        read_optional(&defaults).and_then(|text| {
+            text.map(|text| lua::gtk_scale_setting(&text))
+                .transpose()
+                .map(|s| s.flatten().map(|(value, _)| value))
+        })
+    } else {
+        Ok(None)
     };
     Ok(Host {
+        loader,
+        settings_stamp,
         settings,
         identities,
         default_gtk,
@@ -138,14 +158,14 @@ fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
 /// Omarchy's value while its saved monitor scales set it (true), else
 /// monitors.lua's setting, else Omarchy's default, else 1 (GTK's own).
 fn gtk_scale_now(config: &str, host: &Host, monitors: &[Monitor]) -> Result<(u64, bool), String> {
-    let setting = lua::gtk_scale_setting(config)?;
     if let Some(value) = host.managed_gtk_scale(monitors) {
         return Ok((value, true));
     }
-    Ok((
-        setting.map_or(host.default_gtk.unwrap_or(1), |(value, _)| value),
-        false,
-    ))
+    let value = match lua::gtk_scale_setting(config)? {
+        Some((value, _)) => value,
+        None => host.default_gtk.clone()?.unwrap_or(1),
+    };
+    Ok((value, false))
 }
 
 /// `after` (monitors.lua as Keep writes it) with the GTK scale that
@@ -168,9 +188,14 @@ fn keep_managed_gtk(
         .cloned()
         .collect();
     let left = host.with_settings(Some(settings.to_owned()));
-    match gtk_scale_now(&after, &left, &connected)? {
-        (value, false) if value != managed => lua::set_gtk_scale(&after, managed),
-        _ => Ok(after),
+    if left.managed_gtk_scale(&connected).is_some() {
+        return Ok(after);
+    }
+    // If the host default is computed, an explicit literal still preserves
+    // the known effective GTK value when the final panel scale goes away.
+    match gtk_scale_now(&after, &left, &connected) {
+        Ok((value, _)) if value == managed => Ok(after),
+        _ => lua::set_gtk_scale(&after, managed),
     }
 }
 
@@ -495,6 +520,26 @@ struct Store {
     path: PathBuf,
 }
 
+struct StateWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for StateWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::other(
+                "Display test state exceeds its size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Store {
     fn open() -> Result<Store, String> {
         use std::os::unix::ffi::OsStrExt as _;
@@ -562,7 +607,19 @@ impl Store {
             _ => return Err("The state file's revision is not a number".into()),
         };
         state.insert("revision".into(), revision);
-        let text = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        let mut text = Vec::new();
+        // Budget escaped JSON as it is emitted. Leave room before spawning
+        // for the worker PID, receipts, GTK progress and bounded diagnostics.
+        let limit = if phase(state) == "applying" && !state.contains_key("workerPid") {
+            FILE_LIMIT - (256 << 10)
+        } else {
+            FILE_LIMIT
+        };
+        let mut writer = StateWriter {
+            bytes: &mut text,
+            limit: limit as usize,
+        };
+        serde_json::to_writer(&mut writer, state).map_err(|e| e.to_string())?;
         write_atomic(&self.path, &text, 0o600).map_err(|e| e.to_string())
     }
 }
@@ -815,6 +872,9 @@ fn session_gtk_scale_of(reply: &str) -> Result<Value, String> {
             if !value.is_null() {
                 return Err("The session environment sets GDK_SCALE more than once".into());
             }
+            if scale.len() > 4096 {
+                return Err("The session GDK_SCALE exceeds 4096 bytes".into());
+            }
             value = scale.into();
         }
     }
@@ -876,7 +936,17 @@ fn follow_session(session: &Value, before: &Value, configured: &Value) -> Result
 /// `recorded` when the file has none. A file that cannot be read or
 /// interpreted is an error: nothing is written then.
 fn configured_now(recorded: Option<&Value>) -> Result<Value, String> {
-    match lua::gtk_scale_setting(&read_text(&config_path())?)? {
+    let config = read_text(&config_path())?;
+    if omarchy::defaults_path()
+        .with_file_name("monitor-settings.lua")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        let live = live_monitors()?;
+        let host = host_of(&config, &live)?;
+        return Ok(gtk_scale_now(&config, &host, &live)?.0.into());
+    }
+    match lua::gtk_scale_setting(&config)? {
         Some((value, _)) => Ok(value.into()),
         None => recorded
             .cloned()
@@ -947,13 +1017,6 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The mode bits of `path` (symlinks followed), as `stat().st_mode & 0o777`.
-fn mode_of(path: &Path) -> Result<u32, String> {
-    std::fs::metadata(path)
-        .map(|m| m.mode() & 0o777)
-        .map_err(|e| py::os_error(&e, path))
-}
-
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_cancel(_: libc::c_int) {
@@ -1001,6 +1064,86 @@ fn record_trial(store: &Store, token: &str, entries: Vec<(&str, Value)>) -> Resu
     store.write(&mut state)
 }
 
+fn check_host(config: &str, live: &[Monitor], guard: &Value) -> Result<(), String> {
+    let host = host_of(config, live)?;
+    if guard.as_str() != Some(&host.guard(host.settings.as_deref())) {
+        return Err(HOST_CHANGED.into());
+    }
+    Ok(())
+}
+
+struct SavedFile {
+    exchange: Exchange,
+    receipt: String,
+}
+
+impl SavedFile {
+    fn prepare(
+        store: &Store,
+        token: &str,
+        key: &str,
+        path: &Path,
+        backup: &Path,
+        stamp: &Value,
+        after: &str,
+    ) -> Result<Self, String> {
+        let changed = if key == "configReceipt" {
+            CONFIG_CHANGED
+        } else {
+            HOST_CHANGED
+        };
+        let before = Revision::read(path).map_err(|e| e.to_string())?;
+        if stamp.as_str() != Some(&before.stamp) {
+            return Err(changed.into());
+        }
+        write_atomic(backup, before.text.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+        let exchange = Exchange::new(path.to_owned(), token)?;
+        let receipt = exchange
+            .prepare(&before, after)
+            .map_err(|e| e.to_string())?;
+        if let Err(error) = record_trial(store, token, vec![(key, receipt.clone().into())]) {
+            exchange
+                .cleanup(&receipt, &before.stamp)
+                .map_err(|e| e.to_string())?;
+            return Err(error);
+        }
+        Ok(Self { exchange, receipt })
+    }
+}
+
+#[derive(Default)]
+struct SavedFiles {
+    config: Option<SavedFile>,
+    host: Option<SavedFile>,
+}
+
+impl SavedFiles {
+    fn retain_conflicts(&self, state: &mut State) {
+        for (key, file) in [("configReceipt", &self.config), ("hostReceipt", &self.host)] {
+            if file.as_ref().is_some_and(|f| f.receipt.is_empty()) {
+                state.remove(key);
+            }
+        }
+    }
+
+    fn recover(state: &State) -> Result<Self, String> {
+        let file = |key: &str, path| -> Result<Option<SavedFile>, String> {
+            let Some(receipt) = get(state, key).as_str() else {
+                return Ok(None);
+            };
+            let exchange = Exchange::new(path, get(state, "token").as_str().unwrap_or_default())?;
+            Ok(Some(SavedFile {
+                exchange,
+                receipt: receipt.into(),
+            }))
+        };
+        Ok(Self {
+            config: file("configReceipt", config_path())?,
+            host: file("hostReceipt", omarchy::settings_path())?,
+        })
+    }
+}
+
 /// The detached trial: apply, wait for Keep, Revert, a disconnect or the
 /// 15 s deadline, then save or roll back.
 fn worker(store: &Store, token: &str) -> Result<(), String> {
@@ -1032,9 +1175,30 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let mut gtk_step = "";
     // The session value the trial replaced, read just before its write.
     let mut session_before = None;
-    let mut wrote_config = false;
-    let mut wrote_host = false;
+    let mut saved = SavedFiles::default();
+    let initial = state;
     trap_cancel();
+
+    let preflight = (|| -> Result<(), String> {
+        if Revision::read(&config).map_err(|e| e.to_string())?.stamp
+            != get(&initial, "configStamp").as_str().unwrap_or_default()
+        {
+            return Err(CONFIG_CHANGED.into());
+        }
+        check_host(config_before, &live_monitors()?, get(&initial, "hostGuard"))?;
+        Ok(())
+    })();
+    if let Err(reason) = preflight {
+        // Nothing was applied. Replaying the snapshot here could undo the
+        // very external change that invalidated this plan.
+        let _lock = store.lock("state.lock")?;
+        let mut state = store.read()?;
+        if get(&state, "token").as_str() == Some(token) {
+            end_trial(&mut state, &plan, &snapshot, &reason, &[], None);
+            store.write(&mut state)?;
+        }
+        return Ok(());
+    }
 
     let trial = (|| -> Result<bool, String> {
         if monitor_changes {
@@ -1092,40 +1256,63 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
                 break;
             }
             wait_verified(&proposed, 1)?;
-            if read_text(&config)? != *config_before {
-                return Err("monitors.lua changed during the test; try again".into());
-            }
-            let host_path = omarchy::settings_path();
-            if let Some((before, _)) = host_settings
-                && read_optional(&host_path)?.as_ref() != Some(before)
-            {
-                return Err(HOST_CHANGED.into());
-            }
+            check_host(config_before, &live_monitors()?, get(&initial, "hostGuard"))?;
             {
                 let _lock = store.lock("state.lock")?;
                 let mut state = store.read()?;
                 state.insert("phase".into(), "saving".into());
                 store.write(&mut state)?;
             }
-            write_atomic(&backup, config_before.as_bytes(), 0o600).map_err(|e| e.to_string())?;
-            write_atomic(&config, config_after.as_bytes(), mode_of(&config)?)
-                .map_err(|e| e.to_string())?;
-            wrote_config = true;
-            // Omarchy's saved choices for the displays saved here would win
-            // over monitors.lua on this reload and every one after it.
-            if let Some((before, after)) = host_settings {
-                write_atomic(&store.directory.join(HOST_BACKUP), before.as_bytes(), 0o600)
-                    .map_err(|e| e.to_string())?;
-                write_atomic(&host_path, after.as_bytes(), mode_of(&host_path)?)
-                    .map_err(|e| e.to_string())?;
-                wrote_host = true;
+            // Hyprland may auto-reload as soon as monitors.lua is exchanged.
+            // Publish panel choices first, as recovery also does on rollback.
+            if let Some(after) = host_settings {
+                let host_stamp = get(&initial, "settingsStamp");
+                let file = saved.host.insert(SavedFile::prepare(
+                    store,
+                    token,
+                    "hostReceipt",
+                    &omarchy::settings_path(),
+                    &store.directory.join(HOST_BACKUP),
+                    host_stamp,
+                    after,
+                )?);
+                file.exchange.publish(
+                    &file.receipt,
+                    host_stamp.as_str().unwrap_or_default(),
+                    HOST_CHANGED,
+                )?;
             }
+            let config_stamp = get(&initial, "configStamp");
+            let file = saved.config.insert(SavedFile::prepare(
+                store,
+                token,
+                "configReceipt",
+                &config,
+                &backup,
+                config_stamp,
+                config_after,
+            )?);
+            file.exchange.publish(
+                &file.receipt,
+                config_stamp.as_str().unwrap_or_default(),
+                CONFIG_CHANGED,
+            )?;
+            check_host(
+                config_after,
+                &live_monitors()?,
+                get(&initial, "hostGuardAfter"),
+            )?;
             reload_config(monitor_changes)?;
             let errors = run(&["hyprctl", "configerrors"])?;
             if !errors.is_empty() {
                 return Err(errors);
             }
             wait_verified(&proposed, 4)?;
+            check_host(
+                &read_text(&config)?,
+                &live_monitors()?,
+                get(&initial, "hostGuardAfter"),
+            )?;
             if gtk_changed {
                 // The saved value, or a session value that another program
                 // set since. A failed write fails the Keep, so the revert
@@ -1192,16 +1379,12 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let pending = revert(
         &plan,
         &snapshot,
-        Written {
-            config: wrote_config,
-            host: wrote_host,
-        },
+        &mut saved,
         gtk_step,
         // No GTK write without its record: a busy or broken state file stops
         // the restore with a problem, and the trial stays for recovery when
         // the state cannot be ended either.
         &mut |key, value| record_trial(store, token, vec![(key, value)]),
-        &backup,
         &mut problems,
     );
     let _lock = store.lock("state.lock")?;
@@ -1209,6 +1392,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     if get(&state, "token").as_str() != Some(token) {
         return Ok(());
     }
+    saved.retain_conflicts(&mut state);
     end_trial(&mut state, &plan, &snapshot, &reason, &problems, pending);
     store.write(&mut state)
 }
@@ -1217,9 +1401,8 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
 struct Trial {
     config_before: String,
     config_after: String,
-    /// Omarchy's saved monitor choices before and after Keep removes the
-    /// saved displays' lines (see omarchy), when it removes any.
-    host_settings: Option<(String, String)>,
+    /// Omarchy settings with the edited displays removed, when Keep changes them.
+    host_settings: Option<String>,
     gtk_base: Value,
     gtk_value: Value,
     /// The session value that a restore puts back.
@@ -1241,13 +1424,7 @@ impl Trial {
         let mut trial = Trial {
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
-            host_settings: match (
-                get(state, "hostSettingsBefore").as_str(),
-                get(state, "hostSettingsAfter").as_str(),
-            ) {
-                (Some(before), Some(after)) => Some((before.to_owned(), after.to_owned())),
-                _ => None,
-            },
+            host_settings: get(state, "hostSettingsAfter").as_str().map(str::to_owned),
             gtk_base: get(&gtk, "base").clone(),
             gtk_value: get(&gtk, "value").clone(),
             environment_before: get(state, "gtkEnvironmentBefore").clone(),
@@ -1282,14 +1459,6 @@ impl Trial {
     }
 }
 
-/// The files that a Keep wrote: monitors.lua and Omarchy's saved monitor
-/// choices.
-#[derive(Clone, Copy)]
-struct Written {
-    config: bool,
-    host: bool,
-}
-
 /// The revert: Omarchy's saved monitor choices and monitors.lua back to
 /// what they were if the trial wrote them and they still hold what the
 /// trial wrote, the displays back to the snapshot, the
@@ -1301,54 +1470,23 @@ struct Written {
 fn revert(
     trial: &Trial,
     snapshot: &[Monitor],
-    wrote: Written,
+    saved: &mut SavedFiles,
     gtk_step: &str,
     record: &mut Record<'_>,
-    backup: &Path,
     problems: &mut Vec<String>,
 ) -> Option<Value> {
-    let config = config_path();
-    let changed = |backup: &Path| {
-        format!(
-            "Configuration changed externally; its backup is in {}",
-            backup.display()
-        )
-    };
-    // One reload after both files are back.
     let mut reload = false;
-    if wrote.host
-        && let Some((before, after)) = &trial.host_settings
-    {
-        let path = omarchy::settings_path();
-        let restored = read_optional(&path).and_then(|now| {
-            if now.as_ref() != Some(after) {
-                return Ok(false);
+    for file in [&mut saved.host, &mut saved.config].into_iter().flatten() {
+        match file.exchange.restore(&file.receipt) {
+            Ok(restored) => reload |= restored,
+            Err(error) => {
+                problems.push(error);
+                // Preserve every displaced revision for manual recovery.
+                file.receipt.clear();
             }
-            write_atomic(&path, before.as_bytes(), mode_of(&path)?).map_err(|e| e.to_string())?;
-            Ok(true)
-        });
-        match restored {
-            Ok(true) => reload = true,
-            Ok(false) => problems.push(changed(&backup.with_file_name(HOST_BACKUP))),
-            Err(error) => problems.push(format!("Could not restore displays: {error}")),
         }
     }
-    let restored = (|| -> Result<(), String> {
-        if wrote.config {
-            if read_text(&config)? == trial.config_after {
-                write_atomic(&config, trial.config_before.as_bytes(), mode_of(&config)?)
-                    .map_err(|e| e.to_string())?;
-                reload = true;
-            } else {
-                problems.push(changed(backup));
-            }
-        }
-        if reload {
-            reload_config(trial.monitor_changes)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = restored {
+    if reload && let Err(error) = reload_config(trial.monitor_changes) {
         problems.push(format!("Could not restore displays: {error}"));
     }
     // A failed config restore or reload must not leave the live trial applied.
@@ -1491,8 +1629,19 @@ fn update_compositor_problem(state: &mut State, latest: Option<&str>) -> bool {
 /// `errorProblems` hold the same texts apart, so the panel can translate
 /// each known one.
 fn set_error(state: &mut State, reason: &str, problems: &[String]) {
-    let mut error = reason.to_owned();
-    for problem in problems {
+    // Tool failures may carry megabytes of output; reserve trial state space
+    // for useful diagnostics, including their JSON escapes and duplicate UI fields.
+    let bounded = |message: &str| {
+        if message.len() <= 2048 {
+            message.to_owned()
+        } else {
+            format!("{}…", &message[..message.floor_char_boundary(2048)])
+        }
+    };
+    let reason = bounded(reason);
+    let problems: Vec<_> = problems.iter().map(|p| bounded(p)).collect();
+    let mut error = reason.clone();
+    for problem in &problems {
         error.push(' ');
         error.push_str(problem);
     }
@@ -1586,28 +1735,28 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> 
             trial.monitor_changes = false;
             Vec::new()
         });
-    // The worker may or may not have written monitors.lua (it does on Keep):
-    // restore it only while it holds exactly what the trial wrote.
-    let config = read_text(&config_path()).unwrap_or_default();
-    let wrote_config = trial.config_after != trial.config_before && config == trial.config_after;
-    // The same for Omarchy's saved choices, which Keep writes after it.
-    let wrote_host = trial.host_settings.as_ref().is_some_and(|(_, after)| {
-        read_optional(&omarchy::settings_path()).is_ok_and(|now| now.as_ref() == Some(after))
-    });
-    let backup = store.directory.join("monitors.lua.backup");
+    let mut saved = SavedFiles::recover(state)?;
+    // Older software left no inode witness. Preserve any such file and
+    // point to the previous backup if a legacy save may have published it.
+    if !state.contains_key("configStamp")
+        && matches!(phase(state).as_str(), "saving" | "reverting")
+        && trial.config_before != trial.config_after
+        && read_text(&config_path()).is_ok_and(|s| s == trial.config_after)
+    {
+        problems.push(format!(
+            "Configuration changed externally; its backup is in {}",
+            store.directory.join("monitors.lua.backup").display()
+        ));
+    }
     let pending = revert(
         &trial,
         &snapshot,
-        Written {
-            config: wrote_config,
-            host: wrote_host,
-        },
+        &mut saved,
         &trial.environment_step,
         &mut |key, value| {
             set_or_remove(state, key, value);
             store.write(state)
         },
-        &backup,
         &mut problems,
     );
     let reason = if problems.is_empty() {
@@ -1615,6 +1764,7 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> 
     } else {
         "The display test stopped unexpectedly."
     };
+    saved.retain_conflicts(state);
     end_trial(state, &trial, &snapshot, reason, &problems, pending);
     store.write(state)?;
     Ok(true)
@@ -1679,7 +1829,7 @@ fn patch(state: &mut State, request: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn token() -> Result<String, String> {
+pub(crate) fn token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
@@ -1803,6 +1953,38 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, Action
     } else {
         finish_compositor(store, &mut state)?
     };
+    // The idle state commits the result first. Cleanup can be resumed after
+    // a crash. A changed displacement is left at the reported journal path.
+    if !active(&state) && (state.contains_key("configReceipt") || state.contains_key("hostReceipt"))
+    {
+        let saved = SavedFiles::recover(&state)?;
+        let mut problems: Vec<String> = get(&state, "errorProblems")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect();
+        for (file, key) in [(saved.config, "configStamp"), (saved.host, "settingsStamp")] {
+            if let Some(file) = file
+                && let Err(e) = file
+                    .exchange
+                    .cleanup(&file.receipt, get(&state, key).as_str().unwrap_or_default())
+            {
+                problems.push(format!("{} ({e})", file.exchange.conflict()));
+                state.insert("errorUnseen".into(), true.into());
+            }
+        }
+        if !problems.is_empty() {
+            let reason = get(&state, "errorReason")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            set_error(&mut state, &reason, &problems);
+        }
+        state.remove("configReceipt");
+        state.remove("hostReceipt");
+        store.write(&mut state)?;
+    }
     let unseen = state.contains_key("errorUnseen");
     let shown = (state != read || unseen).then(|| Value::Object(shown_state(&state)));
     match act(store, state, action, request, retry) {
@@ -1830,6 +2012,12 @@ fn shown_state(state: &State) -> State {
     for hidden in [
         "configBefore",
         "configAfter",
+        "configStamp",
+        "configReceipt",
+        "hostReceipt",
+        "settingsStamp",
+        "hostGuard",
+        "hostGuardAfter",
         "hostSettingsBefore",
         "hostSettingsAfter",
         "snapshot",
@@ -1966,33 +2154,51 @@ fn act(
             {
                 return Err("monitors.lua must be a machine-local file outside Stow".into());
             }
-            let before = read_text(&config)?;
+            let config_text = config_text?;
+            let config_rev = Revision::read(&config).map_err(|e| e.to_string())?;
+            let before = py::universal_newlines(&config_rev.text);
+            if config_text != before {
+                return Err(CONFIG_CHANGED.into());
+            }
+            state.insert("configStamp".into(), config_rev.stamp.into());
             if !run(&["hyprctl", "configerrors"])?.is_empty() {
                 return Err("Fix Hyprland configuration errors before saving".into());
             }
             let token = token()?;
             // The record of an earlier trial, kept when the worker does not start.
             let earlier = state.get("gtkCompositor").cloned();
+            let host = host?;
             let mut after = if edited.is_empty() {
                 before.clone()
             } else {
-                lua::update_config(&before, &edited, &draft, &base)?
+                lua::update_config(&before, &edited, &draft, &base, &host.scaled_connectors())?
             };
             // Omarchy's saved choices for the displays this trial saves lose
             // their lines at Keep, or they would win over monitors.lua.
             let host_settings = if edited.is_empty() {
                 None
             } else {
-                let host = host?;
                 let removed = host.without(&edited);
                 if let Some(settings) = &removed {
                     after = keep_managed_gtk(&host, settings, &live, &draft, after)?;
                 }
-                removed.map(|settings| (host.settings.unwrap_or_default(), settings))
+                removed
             };
-            let (before_host, after_host) = host_settings.unzip();
-            set_or_remove(&mut state, "hostSettingsBefore", before_host.into());
-            set_or_remove(&mut state, "hostSettingsAfter", after_host.into());
+            state.insert(
+                "hostGuard".into(),
+                host.guard(host.settings.as_deref()).into(),
+            );
+            state.insert(
+                "hostGuardAfter".into(),
+                host.guard(host_settings.as_deref().or(host.settings.as_deref()))
+                    .into(),
+            );
+            set_or_remove(&mut state, "settingsStamp", host.settings_stamp.into());
+            for key in ["configReceipt", "hostReceipt", "workerPid"] {
+                state.remove(key);
+            }
+            state.remove("hostSettingsBefore");
+            set_or_remove(&mut state, "hostSettingsAfter", host_settings.into());
             if gtk_changed {
                 after = lua::update_gtk_scale(&after, &gtk_value)?;
                 let session = session_gtk_scale()?;
