@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,7 +19,9 @@ use rustix::rand::GetRandomFlags;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::exchange::{Exchange, Revision};
 use crate::lua;
+use crate::omarchy::{self, Host};
 use crate::py;
 
 type Monitor = Map<String, Value>;
@@ -46,6 +48,7 @@ const EDITABLE: [&str; 9] = [
     "disabled",
     "mirrorOf",
 ];
+const MODE: [&str; 3] = ["width", "height", "refreshRate"];
 const ACTIVE: [&str; 4] = ["applying", "testing", "saving", "reverting"];
 /// Per run of a system tool, as before.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,12 +56,17 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the old helper did not have: tool output, files read, a request.
 const TOOL_OUTPUT: usize = 8 << 20;
-const FILE_LIMIT: u64 = 16 << 20;
+const FILE_LIMIT: u64 = crate::exchange::LIMIT;
 const REQUEST_LIMIT: usize = 1 << 20;
 const TRIAL: Duration = Duration::from_secs(15);
+/// Omarchy's saved monitor choices before a Keep removed some (see omarchy).
+const HOST_BACKUP: &str = "omarchy-monitor-settings.backup";
+const GTK_MANAGED: &str = "GTK scale follows the display scales that Omarchy saved";
+const CONFIG_CHANGED: &str = "monitors.lua changed during the test; try again";
+const HOST_CHANGED: &str = "Omarchy's saved display settings changed during the test; try again";
 const POLL: Duration = Duration::from_millis(150);
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -91,6 +99,105 @@ fn read_text(path: &Path) -> Result<String, String> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| format!("{}: {}", path.display(), py::decode_error(&bytes, &e)))?;
     Ok(py::universal_newlines(text))
+}
+
+/// A text file read as it is (UTF-8, at most 16 MiB, no symlink), None when
+/// it does not exist.
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match read_file_limited(path, FILE_LIMIT) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .map(|text| Some(text.to_owned()))
+            .map_err(|e| format!("{}: {}", path.display(), py::decode_error(&bytes, &e))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What Omarchy's own monitor files add to `config` (monitors.lua's text)
+/// for the outputs `live` (see omarchy).
+fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
+    let defaults = omarchy::defaults_path();
+    let loader = defaults
+        .with_file_name("monitor-settings.lua")
+        .try_exists()
+        .map_err(|e| e.to_string())?;
+    let revision = if loader && !omarchy::panel_settings_off(config)? {
+        match Revision::read(&omarchy::settings_path()) {
+            Ok(revision) => Some(revision),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        None
+    };
+    let (settings, settings_stamp) = revision.map(|r| (r.text, r.stamp)).unzip();
+    let identities = if let Some(text) = &settings {
+        let workspaces = read_optional(&omarchy::workspaces_path())?;
+        omarchy::identities(live, workspaces.as_deref(), text)
+    } else {
+        Default::default()
+    };
+    let default_gtk = if loader {
+        read_optional(&defaults).and_then(|text| {
+            text.map(|text| lua::gtk_scale_setting(&text))
+                .transpose()
+                .map(|s| s.flatten().map(|(value, _)| value))
+        })
+    } else {
+        Ok(None)
+    };
+    Ok(Host {
+        loader,
+        settings_stamp,
+        settings,
+        identities,
+        default_gtk,
+    })
+}
+
+/// The GTK scale the configuration gives the session for `monitors`:
+/// Omarchy's value while its saved monitor scales set it (true), else
+/// monitors.lua's setting, else Omarchy's default, else 1 (GTK's own).
+fn gtk_scale_now(config: &str, host: &Host, monitors: &[Monitor]) -> Result<(u64, bool), String> {
+    if let Some(value) = host.managed_gtk_scale(monitors)? {
+        return Ok((value, true));
+    }
+    let value = match lua::gtk_scale_setting(config)? {
+        Some((value, _)) => value,
+        None => host.default_gtk.clone()?.unwrap_or(1),
+    };
+    Ok((value, false))
+}
+
+/// `after` (monitors.lua as Keep writes it) with the GTK scale that
+/// Omarchy's saved monitor scales give now, when Keep leaves only `settings`
+/// of them and that would make GDK_SCALE fall back to another value
+/// (monitors.lua's or Omarchy's default).
+fn keep_managed_gtk(
+    host: &Host,
+    settings: &str,
+    live: &[Monitor],
+    draft: &[Monitor],
+    after: String,
+) -> Result<String, String> {
+    let Some(managed) = host.managed_gtk_scale(live)? else {
+        return Ok(after);
+    };
+    let connected: Vec<Monitor> = draft
+        .iter()
+        .filter(|m| py::truthy(get(m, "connected")))
+        .cloned()
+        .collect();
+    let left = host.with_settings(Some(settings.to_owned()));
+    if left.managed_gtk_scale(&connected)?.is_some() {
+        return Ok(after);
+    }
+    // If the host default is computed, an explicit literal still preserves
+    // the known effective GTK value when the final panel scale goes away.
+    match gtk_scale_now(&after, &left, &connected) {
+        Ok((value, _)) if value == managed => Ok(after),
+        _ => lua::set_gtk_scale(&after, managed),
+    }
 }
 
 fn command_repr(args: &[&str]) -> String {
@@ -414,6 +521,26 @@ struct Store {
     path: PathBuf,
 }
 
+struct StateWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for StateWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::other(
+                "Display test state exceeds its size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Store {
     fn open() -> Result<Store, String> {
         use std::os::unix::ffi::OsStrExt as _;
@@ -481,7 +608,19 @@ impl Store {
             _ => return Err("The state file's revision is not a number".into()),
         };
         state.insert("revision".into(), revision);
-        let text = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        let mut text = Vec::new();
+        // Budget escaped JSON as it is emitted. Leave room before spawning
+        // for the worker PID, receipts, GTK progress and bounded diagnostics.
+        let limit = if phase(state) == "applying" && !state.contains_key("workerPid") {
+            FILE_LIMIT - (256 << 10)
+        } else {
+            FILE_LIMIT
+        };
+        let mut writer = StateWriter {
+            bytes: &mut text,
+            limit: limit as usize,
+        };
+        serde_json::to_writer(&mut writer, state).map_err(|e| e.to_string())?;
         write_atomic(&self.path, &text, 0o600).map_err(|e| e.to_string())
     }
 }
@@ -549,7 +688,7 @@ fn reconcile(state: &mut State, live: &[Monitor]) -> Result<(), String> {
 
 /// Enables sources before mirrors and disables outputs last, in one
 /// `hyprctl eval`.
-fn apply(list: &[Monitor]) -> Result<(), String> {
+fn apply(list: &[Monitor], previous: &[Monitor], hold_positions: bool) -> Result<(), String> {
     let mut ordered: Vec<&Monitor> = list.iter().collect();
     ordered.sort_by_key(|m| {
         (
@@ -559,8 +698,16 @@ fn apply(list: &[Monitor]) -> Result<(), String> {
     });
     let rules: Vec<String> = ordered
         .iter()
-        .map(|m| lua::monitor_rule(m))
+        .filter_map(|m| {
+            let before = previous
+                .iter()
+                .find(|row| get(row, "name") == get(m, "name"));
+            lua::monitor_rule(m, before, hold_positions && enabled(m)).transpose()
+        })
         .collect::<Result<_, _>>()?;
+    if rules.is_empty() {
+        return Ok(());
+    }
     let result = run(&["hyprctl", "eval", &rules.join("; ")])?;
     if result
         .get(..5)
@@ -614,34 +761,125 @@ fn wait_verified(expected: &[Monitor], seconds: u64) -> Result<(), String> {
     Err("The display did not accept these settings".into())
 }
 
-/// Restores the snapshot on the outputs still connected; when none of them
-/// would be enabled, the built-in panel (or the first output) at 0x0, scale 1.
-fn rollback(snapshot: &[Monitor]) -> Result<(), String> {
+/// The worker's durable progress through its first compositor readback.
+enum MonitorStep {
+    Prepared,
+    Applying,
+    Readback(Vec<Monitor>),
+    Confirmed,
+}
+
+impl MonitorStep {
+    fn read(state: &State) -> Result<Self, String> {
+        match state.get("monitorStep") {
+            Some(Value::String(s)) if s == "prepared" => Ok(Self::Prepared),
+            Some(Value::String(s)) if s == "applying" => Ok(Self::Applying),
+            Some(v @ Value::Array(_)) => monitors(v, "The trial's readback").map(Self::Readback),
+            // Older workers and verified trials use the normal field-wise revert.
+            None => Ok(Self::Confirmed),
+            _ => Err("Invalid display trial progress".into()),
+        }
+    }
+}
+
+fn same_mode(a: &Monitor, b: &Monitor) -> bool {
+    MODE.iter().all(|k| py::same(get(a, k), get(b, k)))
+}
+
+/// Undo only fields the trial changed and that still hold its value.
+fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> Result<(), String> {
+    if matches!(step, MonitorStep::Prepared) {
+        return Ok(());
+    }
     let connected = live_monitors()?;
-    let name_of = |key: &str| {
-        connected
-            .iter()
-            .rev()
-            .find(|m| id_key(m) == key)
-            .map(|m| get(m, "name").clone())
-    };
-    let mut restore: Vec<Monitor> = Vec::new();
-    for m in snapshot {
-        if let Some(name) = name_of(&id_key(m)) {
-            let mut m = m.clone();
-            m.insert("name".into(), name);
-            restore.push(m);
+    let mut ambiguous = false;
+    let mut restore = Vec::new();
+    let mut previous = Vec::new();
+    let mut has_source = false;
+    for live in &connected {
+        let key = id_key(live);
+        let mut target = live.clone();
+        let mut compare = live.clone();
+        if let Some(before) = snapshot.iter().find(|m| id_key(m) == key)
+            && let Some(tried) = proposed.iter().find(|m| id_key(m) == key)
+        {
+            let edited = EDITABLE
+                .iter()
+                .any(|k| !py::same(get(before, k), get(tried, k)));
+            // Immediately after a rule, the compositor may report a
+            // substituted mode. Only reclaim that first readback while the
+            // output still holds it; later independent changes stay live.
+            let observed = match step {
+                MonitorStep::Readback(rows) => rows.iter().find(|row| id_key(row) == key),
+                _ => None,
+            };
+            // Hyprland accepts a complete mode. A later resolution can share a
+            // refresh rate with the first readback without being the same mode.
+            let requested_mode = !same_mode(before, tried);
+            let live_is_requested = same_mode(live, tried);
+            let live_is_original = same_mode(live, before);
+            let restore_mode = (requested_mode && live_is_requested)
+                || (edited && observed.is_some_and(|row| same_mode(row, live)));
+            // A disabled readback loses the previous geometry, including a
+            // mirror's. A trial mirror likewise hides an independent layout.
+            let reenable = if py::truthy(get(tried, "disabled")) {
+                !py::truthy(get(before, "disabled")) && py::truthy(get(live, "disabled"))
+            } else {
+                enabled(before)
+                    && py::truthy(get(tried, "mirrorOf"))
+                    && !py::truthy(get(live, "disabled"))
+                    && get(tried, "mirrorOf") == get(live, "mirrorOf")
+            };
+            ambiguous |= matches!(step, MonitorStep::Applying)
+                && edited
+                && !reenable
+                && !live_is_requested
+                && !live_is_original;
+            for k in EDITABLE {
+                if reenable {
+                    target.insert(k.into(), get(before, k).clone());
+                    continue;
+                }
+                if MODE.contains(&k) {
+                    if restore_mode {
+                        target.insert(k.into(), get(before, k).clone());
+                    }
+                    if !matches!(step, MonitorStep::Confirmed) && requested_mode && live_is_original
+                    {
+                        compare.insert(k.into(), get(tried, k).clone());
+                    }
+                    continue;
+                }
+                let (old, wanted, now) = (get(before, k), get(tried, k), get(live, k));
+                let changed = !py::same(old, wanted);
+                let coerced = edited
+                    && observed
+                        .and_then(|row| row.get(k))
+                        .is_some_and(|value| py::same(value, now) && !py::same(now, wanted));
+                if (changed && py::same(now, wanted)) || coerced {
+                    target.insert(k.into(), old.clone());
+                }
+                if !matches!(step, MonitorStep::Confirmed) && changed && py::same(old, now) {
+                    // Reassert the old rule when the first eval was
+                    // refused; unchanged readback does not confirm the rule.
+                    compare.insert(k.into(), wanted.clone());
+                }
+            }
+        }
+        if py::truthy(get(&target, "mirrorOf"))
+            && !connected
+                .iter()
+                .any(|m| get(m, "name") == get(&target, "mirrorOf"))
+        {
+            target.insert("mirrorOf".into(), "".into());
+        }
+        has_source |= enabled(&target);
+        if target != compare {
+            previous.push(compare);
+            restore.push(target);
         }
     }
-    // A disconnected source must not leave the remaining monitor disabled/mirrored.
-    let available: Vec<Value> = restore.iter().map(|m| get(m, "name").clone()).collect();
-    for m in &mut restore {
-        let mirror = get(m, "mirrorOf").clone();
-        if !available.iter().any(|name| py::eq(name, &mirror)) {
-            m.insert("mirrorOf".into(), "".into());
-        }
-    }
-    if !restore.iter().any(|m| !py::truthy(get(m, "disabled"))) {
+    if !has_source {
         let internal = |m: &&Monitor| {
             let name = py::to_str(get(m, "name"));
             ["eDP-", "LVDS-", "DSI-"]
@@ -663,9 +901,16 @@ fn rollback(snapshot: &[Monitor]) -> Result<(), String> {
             fallback.insert(key.into(), value);
         }
         restore = vec![fallback];
+        previous.clear();
     }
-    apply(&restore)?;
-    wait_verified(&restore, 4)
+    if !restore.is_empty() {
+        apply(&restore, &previous, false)?;
+        wait_verified(&restore, 4)?;
+    }
+    if ambiguous {
+        return Err("The display mode changed before the trial could verify it".into());
+    }
+    Ok(())
 }
 
 fn reload_config(monitor_changes: bool) -> Result<(), String> {
@@ -734,6 +979,9 @@ fn session_gtk_scale_of(reply: &str) -> Result<Value, String> {
             if !value.is_null() {
                 return Err("The session environment sets GDK_SCALE more than once".into());
             }
+            if scale.len() > 4096 {
+                return Err("The session GDK_SCALE exceeds 4096 bytes".into());
+            }
             value = scale.into();
         }
     }
@@ -795,9 +1043,19 @@ fn follow_session(session: &Value, before: &Value, configured: &Value) -> Result
 /// `recorded` when the file has none. A file that cannot be read or
 /// interpreted is an error: nothing is written then.
 fn configured_now(recorded: Option<&Value>) -> Result<Value, String> {
-    match lua::gtk_scale_setting(&read_text(&config_path())?)? {
-        (value, Some(_)) => Ok(value.into()),
-        (_, None) => recorded
+    let config = read_text(&config_path())?;
+    if omarchy::defaults_path()
+        .with_file_name("monitor-settings.lua")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        let live = live_monitors()?;
+        let host = host_of(&config, &live)?;
+        return Ok(gtk_scale_now(&config, &host, &live)?.0.into());
+    }
+    match lua::gtk_scale_setting(&config)? {
+        Some((value, _)) => Ok(value.into()),
+        None => recorded
             .cloned()
             .ok_or_else(|| "The saved GDK_SCALE setting is missing from monitors.lua".into()),
     }
@@ -866,13 +1124,6 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The mode bits of `path` (symlinks followed), as `stat().st_mode & 0o777`.
-fn mode_of(path: &Path) -> Result<u32, String> {
-    std::fs::metadata(path)
-        .map(|m| m.mode() & 0o777)
-        .map_err(|e| py::os_error(&e, path))
-}
-
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_cancel(_: libc::c_int) {
@@ -905,9 +1156,7 @@ fn set_or_remove(state: &mut State, key: &str, value: Value) {
     }
 }
 
-/// Records the trial's GTK steps (see gtk_revert and finish_compositor) in
-/// one write, while the state still belongs to this worker's trial. It waits
-/// for state.lock within the store's 5 s deadline.
+/// Record progress under state.lock only while the trial belongs to this worker.
 fn record_trial(store: &Store, token: &str, entries: Vec<(&str, Value)>) -> Result<(), String> {
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
@@ -918,6 +1167,86 @@ fn record_trial(store: &Store, token: &str, entries: Vec<(&str, Value)>) -> Resu
         set_or_remove(&mut state, key, value);
     }
     store.write(&mut state)
+}
+
+fn check_host(config: &str, live: &[Monitor], guard: &Value) -> Result<(), String> {
+    let host = host_of(config, live)?;
+    if guard.as_str() != Some(&host.guard(host.settings.as_deref())) {
+        return Err(HOST_CHANGED.into());
+    }
+    Ok(())
+}
+
+struct SavedFile {
+    exchange: Exchange,
+    receipt: String,
+}
+
+impl SavedFile {
+    fn prepare(
+        store: &Store,
+        token: &str,
+        key: &str,
+        path: &Path,
+        backup: &Path,
+        stamp: &Value,
+        after: &str,
+    ) -> Result<Self, String> {
+        let changed = if key == "configReceipt" {
+            CONFIG_CHANGED
+        } else {
+            HOST_CHANGED
+        };
+        let before = Revision::read(path).map_err(|e| e.to_string())?;
+        if stamp.as_str() != Some(&before.stamp) {
+            return Err(changed.into());
+        }
+        write_atomic(backup, before.text.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+        let exchange = Exchange::new(path.to_owned(), token)?;
+        let receipt = exchange
+            .prepare(&before, after)
+            .map_err(|e| e.to_string())?;
+        if let Err(error) = record_trial(store, token, vec![(key, receipt.clone().into())]) {
+            if exchange.cleanup(&receipt, &before.stamp).is_err() {
+                return Err(exchange.conflict());
+            }
+            return Err(error);
+        }
+        Ok(Self { exchange, receipt })
+    }
+}
+
+#[derive(Default)]
+struct SavedFiles {
+    config: Option<SavedFile>,
+    host: Option<SavedFile>,
+}
+
+impl SavedFiles {
+    fn retain_conflicts(&self, state: &mut State) {
+        for (key, file) in [("configReceipt", &self.config), ("hostReceipt", &self.host)] {
+            if file.as_ref().is_some_and(|f| f.receipt.is_empty()) {
+                state.remove(key);
+            }
+        }
+    }
+
+    fn recover(state: &State) -> Result<Self, String> {
+        let file = |key: &str, path| -> Result<Option<SavedFile>, String> {
+            let Some(receipt) = get(state, key).as_str() else {
+                return Ok(None);
+            };
+            let exchange = Exchange::new(path, get(state, "token").as_str().unwrap_or_default())?;
+            Ok(Some(SavedFile {
+                exchange,
+                receipt: receipt.into(),
+            }))
+        };
+        Ok(Self {
+            config: file("configReceipt", config_path())?,
+            host: file("hostReceipt", omarchy::settings_path())?,
+        })
+    }
 }
 
 /// The detached trial: apply, wait for Keep, Revert, a disconnect or the
@@ -931,16 +1260,17 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         return Ok(());
     }
     let snapshot = monitors(get(&state, "snapshot"), "The trial's snapshot")?;
-    let proposed = monitors(get(&state, "draft"), "The trial's draft")?;
     let mut plan = Trial::of(&state);
     let Trial {
         config_before,
         config_after,
+        host_settings,
         gtk_value,
         session_at_apply,
         monitor_changes,
         ..
     } = &plan;
+    let proposed = plan.proposed.as_ref().map_err(Clone::clone)?;
     let monitor_changes = *monitor_changes;
     let gtk_changed = plan.gtk_changed();
     let config = config_path();
@@ -950,13 +1280,62 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let mut gtk_step = "";
     // The session value the trial replaced, read just before its write.
     let mut session_before = None;
-    let mut wrote_config = false;
+    let mut saved = SavedFiles::default();
+    let initial = state;
     trap_cancel();
 
-    let trial = (|| -> Result<bool, String> {
+    let preflight = (|| -> Result<(), String> {
+        if Revision::read(&config).map_err(|e| e.to_string())?.stamp
+            != get(&initial, "configStamp").as_str().unwrap_or_default()
+        {
+            return Err(CONFIG_CHANGED.into());
+        }
+        check_host(config_before, &live_monitors()?, get(&initial, "hostGuard"))?;
+        Ok(())
+    })();
+    if let Err(reason) = preflight {
+        // Nothing was applied. Replaying the snapshot here could undo the
+        // very external change that invalidated this plan.
+        let _lock = store.lock("state.lock")?;
+        let mut state = store.read()?;
+        if get(&state, "token").as_str() == Some(token) {
+            end_trial(&mut state, &plan, &snapshot, &reason, &[], None);
+            store.write(&mut state)?;
+        }
+        return Ok(());
+    }
+
+    let mut monitor_step = MonitorStep::Prepared;
+    let trial = (|| -> Result<Option<(FileLock, State)>, String> {
         if monitor_changes {
-            apply(&proposed)?;
-            wait_verified(&proposed, 4)?;
+            record_trial(store, token, vec![("monitorStep", "applying".into())])?;
+            monitor_step = MonitorStep::Applying;
+            // A scale or position change must not recommit an unrelated mode.
+            apply(proposed, &snapshot, true)?;
+            let mut first = live_monitors()?;
+            if !verify(proposed, &first)? {
+                // Rollback compares only editable values on the same output.
+                // Keep mode lists and unrelated monitor metadata out of the journal.
+                first.retain_mut(|row| {
+                    let Some(tried) = proposed.iter().find(|m| get(m, "id") == get(row, "id"))
+                    else {
+                        return false;
+                    };
+                    let mode_changed = !same_mode(row, tried);
+                    row.retain(|k, v| {
+                        k == "id"
+                            || (mode_changed && MODE.contains(&k.as_str()))
+                            || (EDITABLE.contains(&k.as_str()) && !py::same(v, get(tried, k)))
+                    });
+                    row.len() > 1
+                });
+                let record = to_value(&first);
+                monitor_step = MonitorStep::Readback(first);
+                record_trial(store, token, vec![("monitorStep", record)])?;
+                wait_verified(proposed, 4)?;
+            }
+            monitor_step = MonitorStep::Confirmed;
+            record_trial(store, token, vec![("monitorStep", Value::Null)])?;
         }
         if gtk_changed {
             // Runtime-only until Keep. Read again just before the claim: a
@@ -1008,26 +1387,64 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             if Instant::now() >= deadline {
                 break;
             }
-            wait_verified(&proposed, 1)?;
-            if read_text(&config)? != *config_before {
-                return Err("monitors.lua changed during the test; try again".into());
-            }
+            wait_verified(proposed, 1)?;
+            check_host(config_before, &live_monitors()?, get(&initial, "hostGuard"))?;
             {
                 let _lock = store.lock("state.lock")?;
                 let mut state = store.read()?;
                 state.insert("phase".into(), "saving".into());
                 store.write(&mut state)?;
             }
-            write_atomic(&backup, config_before.as_bytes(), 0o600).map_err(|e| e.to_string())?;
-            write_atomic(&config, config_after.as_bytes(), mode_of(&config)?)
-                .map_err(|e| e.to_string())?;
-            wrote_config = true;
+            // Hyprland may auto-reload as soon as monitors.lua is exchanged.
+            // Publish panel choices first, as recovery also does on rollback.
+            if let Some(after) = host_settings {
+                let host_stamp = get(&initial, "settingsStamp");
+                let file = saved.host.insert(SavedFile::prepare(
+                    store,
+                    token,
+                    "hostReceipt",
+                    &omarchy::settings_path(),
+                    &store.directory.join(HOST_BACKUP),
+                    host_stamp,
+                    after,
+                )?);
+                file.exchange.publish(
+                    &file.receipt,
+                    host_stamp.as_str().unwrap_or_default(),
+                    HOST_CHANGED,
+                )?;
+            }
+            let config_stamp = get(&initial, "configStamp");
+            let file = saved.config.insert(SavedFile::prepare(
+                store,
+                token,
+                "configReceipt",
+                &config,
+                &backup,
+                config_stamp,
+                config_after,
+            )?);
+            file.exchange.publish(
+                &file.receipt,
+                config_stamp.as_str().unwrap_or_default(),
+                CONFIG_CHANGED,
+            )?;
+            check_host(
+                config_after,
+                &live_monitors()?,
+                get(&initial, "hostGuardAfter"),
+            )?;
             reload_config(monitor_changes)?;
             let errors = run(&["hyprctl", "configerrors"])?;
             if !errors.is_empty() {
                 return Err(errors);
             }
-            wait_verified(&proposed, 4)?;
+            wait_verified(proposed, 4)?;
+            check_host(
+                &read_text(&config)?,
+                &live_monitors()?,
+                get(&initial, "hostGuardAfter"),
+            )?;
             if gtk_changed {
                 // The saved value, or a session value that another program
                 // set since. A failed write fails the Keep, so the revert
@@ -1043,8 +1460,8 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             let _lock = store.lock("state.lock")?;
             let mut state = store.read()?;
             state.insert("phase".into(), "idle".into());
-            state.insert("base".into(), to_value(&proposed));
-            state.insert("draft".into(), to_value(&proposed));
+            state.insert("base".into(), to_value(proposed));
+            state.insert("draft".into(), to_value(proposed));
             clear_error(&mut state);
             state.insert("deadline".into(), 0.into());
             state.remove("gtkEnvironmentStep");
@@ -1057,15 +1474,16 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
                 );
             }
             store.write(&mut state)?;
-            return Ok(true);
+            return Ok(Some((_lock, state)));
         }
-        Ok(false)
+        Ok(None)
     })();
     let mut reason = match trial {
-        Ok(true) => return Ok(()),
-        Ok(false) => String::new(),
+        Ok(Some((_lock, mut state))) => return cleanup_idle(store, &mut state),
+        Ok(None) => String::new(),
         Err(error) => error,
     };
+    plan.monitor_step = Ok(monitor_step);
     if let Some(before) = session_before {
         plan.environment_before = before;
     }
@@ -1094,13 +1512,12 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let pending = revert(
         &plan,
         &snapshot,
-        wrote_config,
+        &mut saved,
         gtk_step,
         // No GTK write without its record: a busy or broken state file stops
         // the restore with a problem, and the trial stays for recovery when
         // the state cannot be ended either.
         &mut |key, value| record_trial(store, token, vec![(key, value)]),
-        &backup,
         &mut problems,
     );
     let _lock = store.lock("state.lock")?;
@@ -1108,14 +1525,20 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     if get(&state, "token").as_str() != Some(token) {
         return Ok(());
     }
+    saved.retain_conflicts(&mut state);
     end_trial(&mut state, &plan, &snapshot, &reason, &problems, pending);
-    store.write(&mut state)
+    store.write(&mut state)?;
+    cleanup_idle(store, &mut state)
 }
 
 /// What a trial changed and how to undo it, from its state.
 struct Trial {
+    proposed: Result<Vec<Monitor>, String>,
+    monitor_step: Result<MonitorStep, String>,
     config_before: String,
     config_after: String,
+    /// Omarchy settings with the edited displays removed, when Keep changes them.
+    host_settings: Option<String>,
     gtk_base: Value,
     gtk_value: Value,
     /// The session value that a restore puts back.
@@ -1135,8 +1558,11 @@ impl Trial {
             .cloned()
             .unwrap_or_default();
         let mut trial = Trial {
+            proposed: monitors(get(state, "draft"), "The trial's draft"),
+            monitor_step: MonitorStep::read(state),
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
+            host_settings: get(state, "hostSettingsAfter").as_str().map(str::to_owned),
             gtk_base: get(&gtk, "base").clone(),
             gtk_value: get(&gtk, "value").clone(),
             environment_before: get(state, "gtkEnvironmentBefore").clone(),
@@ -1171,8 +1597,9 @@ impl Trial {
     }
 }
 
-/// The revert: monitors.lua back to configBefore if the trial wrote it and it
-/// still holds what the trial wrote, the displays back to the snapshot, the
+/// The revert: Omarchy's saved monitor choices and monitors.lua back to
+/// what they were if the trial wrote them and they still hold what the
+/// trial wrote, the displays back to the snapshot, the
 /// session's GTK scale as gtk_revert decides from `gtk_step` (`record`
 /// records each restore step first), then the compositor's after it. Each
 /// thing that failed is added to `problems`. It returns the compositor
@@ -1181,34 +1608,38 @@ impl Trial {
 fn revert(
     trial: &Trial,
     snapshot: &[Monitor],
-    wrote_config: bool,
+    saved: &mut SavedFiles,
     gtk_step: &str,
     record: &mut Record<'_>,
-    backup: &Path,
     problems: &mut Vec<String>,
 ) -> Option<Value> {
-    let config = config_path();
-    let restored = (|| -> Result<(), String> {
-        if wrote_config {
-            if read_text(&config)? == trial.config_after {
-                write_atomic(&config, trial.config_before.as_bytes(), mode_of(&config)?)
-                    .map_err(|e| e.to_string())?;
-                reload_config(trial.monitor_changes)?;
-            } else {
-                problems.push(format!(
-                    "Configuration changed externally; its backup is in {}",
-                    backup.display()
-                ));
+    let mut reload = false;
+    for file in [&mut saved.host, &mut saved.config].into_iter().flatten() {
+        match file.exchange.restore(&file.receipt) {
+            Ok(restored) => reload |= restored,
+            Err(error) => {
+                file.exchange.report(error, problems);
+                // Preserve every displaced revision for manual recovery.
+                file.receipt.clear();
             }
         }
-        Ok(())
-    })();
-    if let Err(error) = restored {
+    }
+    if reload && let Err(error) = reload_config(trial.monitor_changes) {
         problems.push(format!("Could not restore displays: {error}"));
     }
     // A failed config restore or reload must not leave the live trial applied.
     if trial.monitor_changes
-        && let Err(error) = rollback(snapshot)
+        && let Err(error) = trial
+            .proposed
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|proposed| {
+                rollback(
+                    snapshot,
+                    proposed,
+                    trial.monitor_step.as_ref().map_err(Clone::clone)?,
+                )
+            })
     {
         problems.push(format!("Could not restore displays: {error}"));
     }
@@ -1346,8 +1777,19 @@ fn update_compositor_problem(state: &mut State, latest: Option<&str>) -> bool {
 /// `errorProblems` hold the same texts apart, so the panel can translate
 /// each known one.
 fn set_error(state: &mut State, reason: &str, problems: &[String]) {
-    let mut error = reason.to_owned();
-    for problem in problems {
+    // Tool failures may carry megabytes of output; reserve trial state space
+    // for useful diagnostics, including their JSON escapes and duplicate UI fields.
+    let bounded = |message: &str| {
+        if message.len() <= 2048 {
+            message.to_owned()
+        } else {
+            format!("{}…", &message[..message.floor_char_boundary(2048)])
+        }
+    };
+    let reason = bounded(reason);
+    let problems: Vec<_> = problems.iter().map(|p| bounded(p)).collect();
+    let mut error = reason.clone();
+    for problem in &problems {
         error.push(' ');
         error.push_str(problem);
     }
@@ -1375,6 +1817,7 @@ fn end_trial(
         state.insert("errorUnseen".into(), true.into());
     }
     state.insert("deadline".into(), 0.into());
+    state.remove("monitorStep");
     state.remove("gtkEnvironmentStep");
     if trial.gtk_changed() {
         // The compositor step outlives the trial until it succeeds. A
@@ -1441,21 +1884,28 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> 
             trial.monitor_changes = false;
             Vec::new()
         });
-    // The worker may or may not have written monitors.lua (it does on Keep):
-    // restore it only while it holds exactly what the trial wrote.
-    let config = read_text(&config_path()).unwrap_or_default();
-    let wrote_config = trial.config_after != trial.config_before && config == trial.config_after;
-    let backup = store.directory.join("monitors.lua.backup");
+    let mut saved = SavedFiles::recover(state)?;
+    // Older software left no inode witness. Preserve any such file and
+    // point to the previous backup if a legacy save may have published it.
+    if !state.contains_key("configStamp")
+        && matches!(phase(state).as_str(), "saving" | "reverting")
+        && trial.config_before != trial.config_after
+        && read_text(&config_path()).is_ok_and(|s| s == trial.config_after)
+    {
+        problems.push(format!(
+            "Configuration changed externally; its backup is in {}",
+            store.directory.join("monitors.lua.backup").display()
+        ));
+    }
     let pending = revert(
         &trial,
         &snapshot,
-        wrote_config,
+        &mut saved,
         &trial.environment_step,
         &mut |key, value| {
             set_or_remove(state, key, value);
             store.write(state)
         },
-        &backup,
         &mut problems,
     );
     let reason = if problems.is_empty() {
@@ -1463,6 +1913,7 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> 
     } else {
         "The display test stopped unexpectedly."
     };
+    saved.retain_conflicts(state);
     end_trial(state, &trial, &snapshot, reason, &problems, pending);
     store.write(state)?;
     Ok(true)
@@ -1527,7 +1978,7 @@ fn patch(state: &mut State, request: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn token() -> Result<String, String> {
+pub(crate) fn token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
@@ -1641,6 +2092,42 @@ impl From<String> for ActionError {
 /// The error parts that the end of a trial leaves (see end_trial).
 const ERROR_KEYS: [&str; 3] = ["error", "errorReason", "errorProblems"];
 
+fn cleanup_idle(store: &Store, state: &mut State) -> Result<(), String> {
+    // The idle state commits the result first. Cleanup can be resumed after
+    // a crash. A changed displacement is left at the reported journal path.
+    if !active(state) && (state.contains_key("configReceipt") || state.contains_key("hostReceipt"))
+    {
+        let saved = SavedFiles::recover(state)?;
+        let mut problems: Vec<String> = get(state, "errorProblems")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect();
+        for (file, key) in [(saved.config, "configStamp"), (saved.host, "settingsStamp")] {
+            if let Some(file) = file
+                && let Err(e) = file
+                    .exchange
+                    .cleanup(&file.receipt, get(state, key).as_str().unwrap_or_default())
+            {
+                file.exchange.report(e, &mut problems);
+                state.insert("errorUnseen".into(), true.into());
+            }
+        }
+        if !problems.is_empty() {
+            let reason = get(state, "errorReason")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            set_error(state, &reason, &problems);
+        }
+        state.remove("configReceipt");
+        state.remove("hostReceipt");
+        store.write(state)?;
+    }
+    Ok(())
+}
+
 fn command(store: &Store, action: &str, request: &Value) -> Result<Value, ActionError> {
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
@@ -1651,6 +2138,7 @@ fn command(store: &Store, action: &str, request: &Value) -> Result<Value, Action
     } else {
         finish_compositor(store, &mut state)?
     };
+    cleanup_idle(store, &mut state)?;
     let unseen = state.contains_key("errorUnseen");
     let shown = (state != read || unseen).then(|| Value::Object(shown_state(&state)));
     match act(store, state, action, request, retry) {
@@ -1678,7 +2166,16 @@ fn shown_state(state: &State) -> State {
     for hidden in [
         "configBefore",
         "configAfter",
+        "configStamp",
+        "configReceipt",
+        "hostReceipt",
+        "settingsStamp",
+        "hostGuard",
+        "hostGuardAfter",
+        "hostSettingsBefore",
+        "hostSettingsAfter",
         "snapshot",
+        "monitorStep",
         "gtkEnvironmentBefore",
         "gtkEnvironmentStep",
         "gtkCompositor",
@@ -1708,11 +2205,28 @@ fn act(
     let live = live_monitors()?;
     reconcile(&mut state, &live)?;
     let config = config_path();
-    let (current_gtk, gtk_error) =
-        match read_text(&config).and_then(|text| lua::gtk_scale_setting(&text)) {
-            Ok((value, _)) => (Value::from(value), String::new()),
+    let config_text = read_text(&config);
+    let host = config_text
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|text| host_of(text, &live));
+    // While Omarchy's saved monitor scales set GDK_SCALE, a value in
+    // monitors.lua would not last past the next reload: show theirs and
+    // refuse a change (GTK_MANAGED).
+    let (current_gtk, gtk_error) = match (&config_text, &host) {
+        (Ok(text), Ok(host)) => match gtk_scale_now(text, host, &live) {
+            Ok((value, managed)) => (
+                Value::from(value),
+                if managed {
+                    GTK_MANAGED.into()
+                } else {
+                    String::new()
+                },
+            ),
             Err(error) => (Value::Null, error),
-        };
+        },
+        (Err(error), _) | (_, Err(error)) => (Value::Null, error.clone()),
+    };
     let default_gtk = json!({"base": current_gtk, "value": current_gtk});
     let mut gtk = state
         .get("gtkScale")
@@ -1795,18 +2309,57 @@ fn act(
             {
                 return Err("monitors.lua must be a machine-local file outside Stow".into());
             }
-            let before = read_text(&config)?;
+            let config_text = config_text?;
+            let config_rev = Revision::read(&config).map_err(|e| e.to_string())?;
+            let before = py::universal_newlines(&config_rev.text);
+            if config_text != before {
+                return Err(CONFIG_CHANGED.into());
+            }
+            state.insert("configStamp".into(), config_rev.stamp.into());
             if !run(&["hyprctl", "configerrors"])?.is_empty() {
                 return Err("Fix Hyprland configuration errors before saving".into());
             }
             let token = token()?;
             // The record of an earlier trial, kept when the worker does not start.
             let earlier = state.get("gtkCompositor").cloned();
+            let host = host?;
+            let scaled = host.scaled_connectors();
             let mut after = if edited.is_empty() {
                 before.clone()
             } else {
-                lua::update_config(&before, &edited, &draft, &base)?
+                lua::update_config(&before, &edited, &draft, &base, &scaled)?
             };
+            // Omarchy's saved choices for the displays this trial saves lose
+            // their lines at Keep, or they would win over monitors.lua.
+            let host_settings = if edited.is_empty() {
+                None
+            } else {
+                let removed = host.without(&edited)?;
+                // Removing a position-only row cannot remove GTK authority.
+                if let Some(settings) = &removed
+                    && edited
+                        .iter()
+                        .any(|m| get(m, "name").as_str().is_some_and(|n| scaled.contains(n)))
+                {
+                    after = keep_managed_gtk(&host, settings, &live, &draft, after)?;
+                }
+                removed
+            };
+            state.insert(
+                "hostGuard".into(),
+                host.guard(host.settings.as_deref()).into(),
+            );
+            state.insert(
+                "hostGuardAfter".into(),
+                host.guard(host_settings.as_deref().or(host.settings.as_deref()))
+                    .into(),
+            );
+            set_or_remove(&mut state, "settingsStamp", host.settings_stamp.into());
+            for key in ["configReceipt", "hostReceipt", "workerPid"] {
+                state.remove(key);
+            }
+            state.remove("hostSettingsBefore");
+            set_or_remove(&mut state, "hostSettingsAfter", host_settings.into());
             if gtk_changed {
                 after = lua::update_gtk_scale(&after, &gtk_value)?;
                 let session = session_gtk_scale()?;
@@ -1829,6 +2382,9 @@ fn act(
             state.insert("configBefore".into(), before.into());
             state.insert("configAfter".into(), after.into());
             state.insert("monitorChanges".into(), (!edited.is_empty()).into());
+            if !edited.is_empty() {
+                state.insert("monitorStep".into(), "prepared".into());
+            }
             store.write(&mut state)?;
             match spawn_worker(&token) {
                 Ok(pid) => {

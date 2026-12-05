@@ -12,8 +12,7 @@ shell and its children while every popup stays closed.
   tests/runtime-idle.py [--plugin DIR] [--instances 3] [--seconds 30]
                         [--max-idle-spawns N]
 
-The host is Omarchy 4.5: FOAMY_HOST_45, else $OMARCHY_TEST_ROOT/shell, else
-the installed /usr/share/omarchy/shell.
+The kit selects the configured test shell or the installed Omarchy release.
 
 Exits 1 when more than --max-idle-spawns calls happen in the idle window
 (the regression check; default 0), or on a QML error or a host command.
@@ -113,14 +112,10 @@ def main():
     parser.add_argument("--max-idle-spawns", type=int, default=0)
     args = parser.parse_args()
     plugin = Path(args.plugin).resolve()
-    # Set before the harness reads its hosts.
-    if not os.environ.get("FOAMY_HOST_45"):
-        root = os.environ.get("OMARCHY_TEST_ROOT")
-        os.environ["FOAMY_HOST_45"] = str(Path(root) / "shell") if root else "/usr/share/omarchy/shell"
     sys.path.insert(0, str(kit_preview(plugin)))
     import harness  # noqa: E402
 
-    run = harness.Run("4.5", SHELL, plugin=plugin, prefix="foamy-monitor-idle-")
+    run = harness.Run(harness.test_host(), SHELL, plugin=plugin, prefix="foamy-monitor-idle-")
     try:
         home = Path(run.env["HOME"])
         (home / ".config/hypr").mkdir(parents=True)
@@ -155,7 +150,7 @@ def main():
             run.stop()
         used = end_cpu - start_cpu
         startup = calls(log)[:start_calls]
-        print(f"plugin {plugin} host 4.5, {args.instances} instances, idle window {args.seconds:.0f} s")
+        print(f"plugin {plugin} host {run.host_name}, {args.instances} instances, idle window {args.seconds:.0f} s")
         print(f"startup calls: {len(startup)}  ({', '.join(sorted({kind(c) for c in startup}))})")
         print(f"idle calls: {len(window)}  idle CPU: {used:.2f} s = {100 * used / args.seconds:.2f} % of one core")
         kinds = {}

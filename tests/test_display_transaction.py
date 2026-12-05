@@ -13,13 +13,17 @@ bin/<arch>/foamy-monitor-helper), e.g.
   FOAMY_HELPER='["/abs/bin/aarch64/foamy-monitor-helper"]' python3 -I tests/test_display_transaction.py
 """
 
+import ctypes
 import fcntl
 import json
 import os
 import platform
 from pathlib import Path
 import re
+import select
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -110,7 +114,7 @@ def monitor(name="DP-1", disabled=False, **changes):
 
 
 FAKE_HYPRCTL = r"""
-import json, os, re, struct, sys
+import json, math, os, re, struct, sys
 from pathlib import Path
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write('\t'.join(['hyprctl'] + sys.argv[1:]) + '\n')
@@ -120,6 +124,14 @@ with open(os.environ['TEST_CALLS'], 'a') as log:
 def matches(name):
     want, call = os.environ.get(name), ' '.join(['hyprctl'] + sys.argv[1:])
     return bool(want) and (call == want[:-1] if want.endswith('$') else call.startswith(want))
+if os.environ.get('TEST_KILL_IN_PREFLIGHT') and sys.argv[1:]==['monitors','all','-j']:
+    if b'worker' in Path(f'/proc/{os.getppid()}/cmdline').read_bytes().split(b'\0'):
+        os.kill(os.getppid(), 9); sys.exit(1)
+# Kill a worker polling a rejected mode, after it consumed the first readback.
+if os.environ.get('TEST_KILL_ON_VERIFY_RETRY') and sys.argv[1:]==['monitors','all','-j']:
+    calls=Path(os.environ['TEST_CALLS']).read_text().split('hyprctl\teval\t')
+    if len(calls)>1 and calls[-1].count('hyprctl\tmonitors\tall\t-j')==2:
+        os.kill(os.getppid(), 9); sys.exit(1)
 if matches('TEST_KILL_CALLER'):
     os.kill(os.getppid(), 9); sys.exit(1)
 if os.environ.get('TEST_HYPRCTL_EXIT'):
@@ -133,6 +145,8 @@ errors=Path(os.environ['TEST_CALLS'] + '.errors')
 refuse=os.environ.get('TEST_EVAL_ERROR')
 if args[0]=='monitors': print(rows if isinstance(rows, str) else json.dumps(rows))
 elif args[0]=='configerrors':
+    if 'TEST_SAVE_ON_CONFIGERRORS' in os.environ:
+        (Path(os.environ['XDG_STATE_HOME'])/'omarchy/monitors/settings').write_text(os.environ['TEST_SAVE_ON_CONFIGERRORS'])
     # The helper's own file goes away (TEST_UNLINK), so it cannot start its worker.
     if os.environ.get('TEST_UNLINK'): os.unlink(os.environ['TEST_UNLINK'])
     print(errors.read_text() if errors.exists() else os.environ.get('TEST_CONFIG_ERRORS', ''))
@@ -143,26 +157,41 @@ elif args[0]=='reload' and os.environ.get('TEST_RELOAD_ERROR'):
 elif args[0] in ('eval','reload'):
     if args[0]=='eval': source=args[1]
     else: source=(Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').read_text()
+    source='\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('--'))
     env_path=Path(os.environ['TEST_GTK_ENV'])
     environment=json.loads(env_path.read_text())
-    gtk=re.search(r'hl\.env\("GDK_SCALE",\s*"((?:\\.|[^"\\])*)"\)',source)
+    gdk_pattern=r'hl\.env\("GDK_SCALE",\s*"((?:\\.|[^"\\])*)"\)'
+    gtk=re.search(gdk_pattern,source)
     if not gtk and 'hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))' in source:
         gtk=re.search(r'local omarchy_gdk_scale = (\d+)',source)
+    # A reload loads Omarchy's defaults before monitors.lua (Omarchy 4.6).
+    defaults=Path(os.environ['OMARCHY_PATH'])/'default/hypr/monitors.lua'
+    if not gtk and args[0]=='reload' and defaults.exists():
+        gtk=re.search(gdk_pattern,defaults.read_text())
     if gtk:
         environment['compositor']=re.sub(r'\\(.)',r'\1',gtk[1])
         env_path.write_text(json.dumps(environment))
     monitor_source='' if args==['reload','config-only'] else source
+    positioned=set()
     for body in re.findall(r'hl\.monitor\(\{(.*?)\}\)',monitor_source,re.S):
         values={}
         for key, raw in re.findall(r'(\w+)\s*=\s*("(?:\\.|[^"\\])*"|true|false|[\d.eE+-]+)',body):
             values[key]=json.loads(raw)
+        if re.search(r'\bscale\s*=\s*omarchy_monitor_scale\b',body) and 'TEST_AUTO_SCALE' in os.environ:
+            values['scale']=float(os.environ['TEST_AUTO_SCALE'])
         target=values.get('output','')
         for row in rows:
             if target not in (row['name'],'desc:'+row['description']): continue
+            if os.environ.get('TEST_DORMANT_MODE') and 'mode' not in values:
+                if (row['disabled'] and values.get('disabled') is False) or (row['mirrorOf'] and values.get('mirror')==''):
+                    row['refreshRate']=120.0
             if 'mode' in values:
                 mode=re.fullmatch(r'(\d+)x(\d+)@([\d.]+)',values['mode'])
                 row.update(width=int(mode[1]),height=int(mode[2]),refreshRate=float(mode[3]))
+                if args[0]=='eval' and target==os.environ.get('TEST_SUBSTITUTE_MODE_ON'):
+                    row['refreshRate']=120.0
             if 'position' in values:
+                positioned.add(row['name'])
                 x,y=values['position'].split('x');row.update(x=int(x),y=int(y))
             for key in ('scale','transform','disabled'):
                 if key in values: row[key]=values[key]
@@ -170,6 +199,44 @@ elif args[0] in ('eval','reload'):
             if 'scale' in values and os.environ.get('TEST_FLOAT_SCALE'):
                 row['scale']=float('%.8g' % struct.unpack('f', struct.pack('f', values['scale']))[0])
             if 'mirror' in values: row['mirrorOf']=values['mirror']
+    if args[0]=='eval' and os.environ.get('TEST_AUTO_ARRANGE'):
+        right=0
+        for row in rows:
+            if row['disabled'] or row['mirrorOf']: continue
+            if row['name'] not in positioned: row['x']=right
+            right=max(right,row['x']+round(row['width']/row['scale']))
+    # Then Omarchy 4.6's monitor-settings.lua: each display's saved choices
+    # (by description, as no workspaces file names another identity) win
+    # over monitors.lua, and GDK_SCALE follows the lowest scale while one is
+    # saved, unless monitors.lua turns them off.
+    settings=Path(os.environ['XDG_STATE_HOME'])/'omarchy/monitors/settings'
+    panel_off=re.search(r'^omarchy_monitor_panel_settings\s*=\s*false',source,re.M)
+    if args[0]=='reload' and defaults.with_name('monitor-settings.lua').exists() and settings.exists() and not panel_off:
+        saved={}
+        for line in settings.read_text().split('\n'):
+            fields=line.split('\t')
+            if len(fields) in (4,5) and fields[-1]: saved[fields[-1]]=fields
+        chosen,lowest=False,None
+        for row in rows:
+            if row['disabled'] or row.get('mirrorOf'): continue
+            fields=saved.get(row['description'])
+            if fields and args==['reload']:
+                if fields[0]:
+                    mode=re.fullmatch(r'(\d+)x(\d+)@?([\d.]*)',fields[0])
+                    row.update(width=int(mode[1]),height=int(mode[2]))
+                    if mode[3]: row['refreshRate']=float(mode[3])
+                if fields[1]:
+                    x,y=fields[1].split('x');row.update(x=int(x),y=int(y))
+                if fields[2]: row['scale']=float(fields[2])
+                if len(fields)==5 and fields[3]: row['transform']=int(fields[3])
+            own=float(fields[2]) if fields and fields[2] else None
+            chosen=chosen or own is not None
+            value=own if own is not None else row['scale']
+            lowest=value if lowest is None else min(lowest,value)
+        if chosen:
+            environment=json.loads(env_path.read_text())
+            environment['compositor']=str(max(1,math.floor(lowest+0.5)))
+            env_path.write_text(json.dumps(environment))
     # One eval that the compositor accepts and then shows at another advertised
     # refresh rate; the marker goes with it, so the next eval (the rollback) works.
     wrong=Path(os.environ['TEST_CALLS'] + '.wrong')
@@ -185,6 +252,8 @@ elif args[0] in ('eval','reload'):
         environment=json.loads(env_path.read_text())
         environment.update(systemd=os.environ['TEST_SET_SESSION'],dbus=os.environ['TEST_SET_SESSION'])
         env_path.write_text(json.dumps(environment))
+    if args[0]=='reload' and os.environ.get('TEST_EDIT_DISPLACED'):
+        Path(os.environ['TEST_EDIT_DISPLACED']).write_text('later edit on the old inode')
     if args[0]=='reload' and os.environ.get('TEST_AFTER_RELOAD'):
         (Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').write_text(os.environ['TEST_AFTER_RELOAD'])
     # Another trial takes the state over while this one sets its displays.
@@ -264,6 +333,11 @@ class Compositor:
             executable.chmod(0o700)
         self.config = self.directory / "config/hypr/monitors.lua"
         self.config.parent.mkdir(parents=True)
+        # Omarchy 4.6's defaults and saved monitor choices; none unless a test writes them.
+        self.omarchy = self.directory / "omarchy"
+        self.state_home = self.directory / "state"
+        self.defaults = self.omarchy / "default/hypr/monitors.lua"
+        self.host_settings = self.state_home / "omarchy/monitors/settings"
         self.displays = self.directory / "displays.json"
         self.gtk_environment = self.directory / "gtk-environment.json"
         self.calls = self.directory / "calls.log"
@@ -286,6 +360,8 @@ class Compositor:
         self.displays.write_text(json.dumps(displays if displays is not None else [monitor()]))
         self.gtk_environment.write_text(json.dumps(dict(compositor=gtk, systemd=gtk, dbus=gtk)))
         self.calls.write_text("")
+        for directory in (self.omarchy, self.state_home):
+            shutil.rmtree(directory, ignore_errors=True)
         for marker in (self.errors, self.wrong, self.session_set):
             if marker.exists():
                 marker.unlink()
@@ -294,6 +370,9 @@ class Compositor:
             "HOME": str(self.directory / "home"),
             "XDG_RUNTIME_DIR": str(runtime),
             "XDG_CONFIG_HOME": str(self.directory / "config"),
+            # Never the host's /usr/share/omarchy or ~/.local/state.
+            "OMARCHY_PATH": str(self.omarchy),
+            "XDG_STATE_HOME": str(self.state_home),
             "HYPRLAND_INSTANCE_SIGNATURE": "isolated-test",
             "TEST_DISPLAYS": str(self.displays),
             "TEST_GTK_ENV": str(self.gtk_environment),
@@ -1171,8 +1250,16 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         )
 
     def test_trial_applies_sources_before_mirrors_and_disables_last(self):
-        displays = [monitor("eDP-1"), monitor("DP-1", x=1920), monitor("HDMI-A-1", x=3840)]
-        reply, _ = self.c.plan("", displays, [("eDP-1", {"disabled": True}), ("HDMI-A-1", {"mirrorOf": "DP-1"})])
+        displays = [monitor("eDP-1"), monitor("DP-1", disabled=True, x=1920), monitor("HDMI-A-1", x=3840)]
+        reply, _ = self.c.plan(
+            "",
+            displays,
+            [
+                ("DP-1", {"disabled": False}),
+                ("eDP-1", {"disabled": True}),
+                ("HDMI-A-1", {"mirrorOf": "DP-1"}),
+            ],
+        )
         self.assertTrue(reply["ok"], reply)
         first = next(line for line in self.c.calls.read_text().splitlines() if line.startswith("hyprctl\teval\t"))
         outputs = re.findall(r'output = "([^"]+)"', first)
@@ -1444,6 +1531,138 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertNotIn("errorReason", patched["state"])
         self.assertNotIn("errorProblems", patched["state"])
         self.assertEqual(self.c.calls.read_text().count("hyprctl\treload"), 0)
+
+    def test_activating_an_output_sets_its_draft_mode(self):
+        for dormant, changes in (({"disabled": True}, {"disabled": False}), ({"mirrorOf": "DP-1"}, {"mirrorOf": ""})):
+            with self.subTest(dormant):
+                self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920, **dormant)])
+                ident = self.call("status")["state"]["draft"][1]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": changes})["ok"])
+                self.assertTrue(self.call("apply", extra={"TEST_DORMANT_MODE": "1"})["ok"])
+                state = self.wait_phase("testing")["state"]
+                row = json.loads(self.displays.read_text())[1]
+                self.assertEqual(
+                    (row["disabled"], row["mirrorOf"], row["refreshRate"], row["x"]), (False, "", 60, 1920)
+                )
+                self.call("revert", {"token": state["token"]})
+                self.assertFalse(self.wait_phase("idle")["state"]["error"])
+
+    def test_scale_trial_preserves_the_draft_layout_on_auto_positioned_outputs(self):
+        self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920)])
+        ident = self.call("status")["state"]["draft"][0]["id"]
+        self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+        self.assertTrue(self.call("apply", extra={"TEST_AUTO_ARRANGE": "1"})["ok"])
+        state = self.wait_phase("testing")
+        self.assertEqual([(r["scale"], r["x"]) for r in json.loads(self.displays.read_text())], [(1.25, 0), (1, 1920)])
+        self.call("revert", {"token": state["state"]["token"]})
+        self.assertFalse(self.wait_phase("idle")["state"]["error"])
+
+    def test_reenable_uses_the_snapshot_after_disabled_readback_loses_geometry(self):
+        for mirror, crash in (("", False), ("DP-1", False), ("", True), ("DP-1", True)):
+            with self.subTest(mirror=mirror, crash=crash):
+                self.c.reset(
+                    self.original, [monitor(), monitor("DP-2", x=1920, refreshRate=120.0, scale=1.25, mirrorOf=mirror)]
+                )
+                ident = self.call("status")["state"]["draft"][1]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"disabled": True, "mirrorOf": ""}})["ok"])
+                result = self.call("apply", extra={"TEST_KILL_AFTER": "hyprctl eval"} if crash else {})
+                self.assertTrue(result["ok"], result)
+                if crash:
+                    self.wait_dead(result["state"]["workerPid"])
+                else:
+                    self.wait_phase("testing")
+                rows = json.loads(self.displays.read_text())
+                self.assertTrue(rows[1]["disabled"])
+                rows[1].update(width=0, height=0, refreshRate=0, scale=1, x=0, y=0)
+                self.displays.write_text(json.dumps(rows))
+                if not crash:
+                    self.call("revert", {"token": result["state"]["token"]})
+                state = self.wait_phase("idle")["state"]
+                row = json.loads(self.displays.read_text())[1]
+                self.assertEqual(
+                    (
+                        row["disabled"],
+                        row["mirrorOf"],
+                        row["width"],
+                        row["height"],
+                        row["refreshRate"],
+                        row["scale"],
+                        row["x"],
+                    ),
+                    (False, mirror, 1920, 1080, 120, 1.25, 1920),
+                )
+                self.assertEqual(state["error"], self.RECOVERED if crash else "")
+
+    def test_scale_trial_leaves_display_modes_alone_when_the_worker_dies(self):
+        for output in ("DP-1", "DP-2"):
+            with self.subTest(output):
+                self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920)])
+                ident = self.call("status")["state"]["draft"][0]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+                result = self.call(
+                    "apply", extra={"TEST_SUBSTITUTE_MODE_ON": output, "TEST_KILL_AFTER": "hyprctl eval"}
+                )
+                self.assertTrue(result["ok"], result)
+                self.wait_dead(result["state"]["workerPid"])
+                state = self.call("status")["state"]
+                rows = json.loads(self.displays.read_text())
+                self.assertEqual([(row["scale"], row["refreshRate"]) for row in rows], [(1, 60), (1, 60)])
+                self.assertEqual(state["error"], self.RECOVERED)
+
+    def test_crash_during_initial_monitor_apply_recovers_only_the_trial(self):
+        before = {"TEST_KILL_CALLER": "hyprctl eval"}
+        after = {"TEST_KILL_AFTER": "hyprctl eval"}
+        readback = {"TEST_KILL_ON_VERIFY_RETRY": "1"}
+        for stage, kill, later, expected, problem in (
+            ("in preflight", {"TEST_KILL_IN_PREFLIGHT": "1"}, {"scale": 1.25}, (1.25, 60), False),
+            ("before eval", before, {"refreshRate": 120}, (1, 120), True),
+            ("after eval", after, {}, (1, 120), True),
+            ("later rate before readback", after, {"refreshRate": 90}, (1, 90), True),
+            ("failed restore", after, {}, (1, 120), True),
+            ("first readback", readback, {"scale": 1.5}, (1.5, 60), False),
+            ("later mode", readback, {"refreshRate": 90}, (1, 90), False),
+            ("new resolution at same rate", readback, {"width": 1280, "height": 720}, (1, 120), False),
+            ("confirmed", {}, {"refreshRate": 120}, (1, 120), False),
+        ):
+            with self.subTest(stage):
+                primary = monitor()
+                primary["availableModes"].extend(["1920x1080@90.00Hz", "1280x720@120.00Hz"])
+                self.c.reset(self.original, [primary, monitor("DP-2", x=1920)])
+                ident = self.call("status")["state"]["draft"][0]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+                substituted = kill in (after, readback)
+                if substituted:
+                    self.c.wrong.touch()
+                result = self.call("apply", extra=kill)
+                self.assertTrue(result["ok"], result)
+                pid = result["state"]["workerPid"]
+                if kill:
+                    self.wait_dead(pid)
+                else:
+                    self.wait_phase("testing")
+                    self.kill_worker(pid)
+                rows = json.loads(self.displays.read_text())
+                if substituted:
+                    self.assertEqual((rows[0]["scale"], rows[0]["refreshRate"]), (1.25, 120))
+                # Another client edits the position and the untouched output.
+                rows[0].update(later, y=40)
+                rows[1].update(scale=1.5, refreshRate=120)
+                self.displays.write_text(json.dumps(rows))
+                if stage == "failed restore":
+                    self.c.wrong.touch()
+
+                state = self.call("status")["state"]
+                rows = json.loads(self.displays.read_text())
+                self.assertEqual((rows[0]["scale"], rows[0]["refreshRate"]), expected)
+                self.assertEqual(
+                    (rows[0]["width"], rows[0]["height"]), (later.get("width", 1920), later.get("height", 1080))
+                )
+                self.assertEqual((rows[0]["y"], rows[1]["scale"], rows[1]["refreshRate"]), (40, 1.5, 120))
+                if problem:
+                    self.assertTrue(state["errorProblems"], state["error"])
+                    self.assertNotEqual(state["errorReason"], self.RECOVERED)
+                else:
+                    self.assertEqual(state["error"], self.RECOVERED)
 
     def test_worker_killed_before_its_gtk_scale_write_leaves_the_session_value(self):
         # GDK_SCALE is shared by the user session; here it is 3 although
@@ -2308,18 +2527,16 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.call("status")
         self.assertEqual(self.gtk(), self.everywhere("3"))
 
-    def test_worker_killed_while_saving_restores_monitors_lua(self):
+    def test_worker_killed_before_saving_leaves_an_identical_external_save(self):
         result = self.start()
         self.kill_worker(result["state"]["workerPid"])
-        # As if it died right after writing the new monitors.lua.
-        saved = self.c.state_file(result)
-        self.config.write_text(saved["configAfter"])
-        self.edit_state(result, phase="saving")
+        after = self.c.state_file(result)["configAfter"]
+        external = self.config.with_suffix(".external")
+        external.write_text(after)
+        external.replace(self.config)
         reply = self.call("status")
         self.assertEqual(reply["state"]["phase"], "idle")
-        self.assertEqual(reply["state"]["error"], self.RECOVERED)
-        self.assertEqual(self.config.read_text(), self.original)
-        self.assertIn("hyprctl\treload\n", self.c.calls.read_text())
+        self.assertEqual(self.config.read_text(), after)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
 
     def test_worker_killed_after_an_external_config_edit_keeps_the_edit(self):
@@ -2516,6 +2733,399 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(result["state"]["error"], translated("monitors.lua changed during the test; try again"))
         self.assertEqual(self.config.read_text(), changed)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
+
+
+# Omarchy 4.6: default/hypr/monitors.lua loads before monitors.lua, whose
+# template sets no GTK scale; default/hypr/monitor-settings.lua applies the
+# saved choices after it (the fake hyprctl's reload does the same).
+OMARCHY46_DEFAULTS = """-- Omarchy's monitor defaults.
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
+hl.env("GDK_SCALE", "2")
+"""
+OMARCHY46_CONFIG = """-- Scale, resolution and arrangement are set from the monitor panel.
+-- hl.env("GDK_SCALE", "1")
+"""
+GTK_MANAGED = "GTK scale follows the display scales that Omarchy saved"
+HOST_CHANGED = "Omarchy's saved display settings changed during the test; try again"
+
+
+class Omarchy46Tests(unittest.TestCase):
+    """Keep against Omarchy 4.6's defaults and saved monitor choices."""
+
+    def setUp(self):
+        self.c = Compositor()
+
+    def tearDown(self):
+        self.c.cleanup()
+
+    def session(self, config=OMARCHY46_CONFIG, settings=None, displays=None, gtk="2"):
+        self.c.reset(config, displays, gtk=gtk)
+        self.c.defaults.parent.mkdir(parents=True)
+        self.c.defaults.write_text(OMARCHY46_DEFAULTS)
+        self.c.defaults.with_name("monitor-settings.lua").touch()
+        if settings is not None:
+            self.c.host_settings.parent.mkdir(parents=True)
+            self.c.host_settings.write_text(settings)
+
+    def displays(self):
+        return {row["name"]: row for row in json.loads(self.c.displays.read_text())}
+
+    def trial(self, patches=(), gtk=None, **apply):
+        state = self.c.call("status")["state"]
+        for name, changes in patches:
+            ident = next(m["id"] for m in state["draft"] if m["name"] == name)
+            self.assertTrue(self.c.call("patch", {"id": ident, "changes": changes})["ok"])
+        if gtk is not None:
+            self.assertTrue(self.c.call("gtk-scale", {"value": gtk})["ok"])
+        reply = self.c.call("apply", **apply)
+        self.assertTrue(reply["ok"], reply)
+        return self.c.wait_phase("testing")
+
+    def keep(self, testing):
+        self.assertTrue(self.c.call("keep", {"token": testing["state"]["token"]})["ok"])
+        return self.c.wait_phase("idle")
+
+    def reload(self):
+        """A later reload or login, as Hyprland runs it."""
+        subprocess.run([str(self.c.bin / "hyprctl"), "reload"], env=self.c.env, check=True, capture_output=True)
+
+    def test_omarchys_default_gtk_scale_is_the_base_and_1_can_be_kept(self):
+        self.session()
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 2, "value": 2, "error": ""})
+        result = self.keep(self.trial(gtk=1))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(result["gtkScale"], {"base": 1, "value": 1, "error": ""})
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG.rstrip() + '\nhl.env("GDK_SCALE", "1")\n')
+        self.reload()
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+        # Omarchy 4.5 has no defaults file: no setting is GTK's own 1.
+        self.c.reset(OMARCHY46_CONFIG)
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 1, "value": 1, "error": ""})
+
+    def test_keep_removes_omarchys_saved_choices_only_for_the_saved_display(self):
+        settings = "1920x1080@60\t0x0\t1.5\t0\tTest DP-1\n\t\t1\tTest DP-2\n\t\t2\tGone\n"
+        displays = [monitor("DP-1", scale=1.5), monitor("DP-2", x=1280)]
+        self.session(settings=settings, displays=displays)
+        result = self.keep(self.trial([("DP-1", {"scale": 2})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t1\tTest DP-2\n\t\t2\tGone\n")
+        backup = Path(result["statePath"]).parent / "omarchy-monitor-settings.backup"
+        self.assertEqual(backup.read_text(), settings)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertIn('output = "desc:Test DP-1"', self.c.config.read_text())
+        for hidden in ("hostSettingsBefore", "hostSettingsAfter"):
+            self.assertNotIn(hidden, result["state"])
+        # The saved scale stays the display's after the next reload too.
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
+
+    def test_position_only_keep_persists_the_effective_scale_over_local_auto(self):
+        config = 'local omarchy_monitor_scale = "auto"\nhl.monitor({ output = "", scale = omarchy_monitor_scale })\n'
+        self.session(config=config, settings="\t\t1.5\tTest DP-1\n", displays=[monitor("DP-1", scale=1.5)])
+        self.c.env["TEST_AUTO_SCALE"] = "1"
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 10})]))["state"]["error"], "")
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_panel_choices_are_published_before_the_config_auto_reload(self):
+        self.session(settings="\t\t1.5\tTest DP-1\n", displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        # Hyprland watches monitors.lua. Observe publication order on both
+        # directories with the same Linux inotify queue, independent of polling.
+        libc = ctypes.CDLL(None)
+        moved_to = 0x80
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.assertGreaterEqual(fd, 0)
+        try:
+            names = {}
+            for path in (self.c.host_settings, self.c.config):
+                wd = libc.inotify_add_watch(fd, os.fsencode(path.parent), moved_to)
+                self.assertGreaterEqual(wd, 0)
+                names[wd] = os.fsencode(path.name)
+            self.assertEqual(self.keep(testing)["state"]["error"], "")
+            events = os.read(fd, 8192)
+            found = []
+            at = 0
+            while at < len(events):
+                wd, _, _, size = struct.unpack_from("iIII", events, at)
+                name = events[at + 16 : at + 16 + size].rstrip(b"\0")
+                if names.get(wd) == name:
+                    found.append(name)
+                at += 16 + size
+            self.assertEqual(found, [b"settings", b"monitors.lua"])
+        finally:
+            os.close(fd)
+
+    def test_unknown_host_gtk_default_allows_a_display_only_keep(self):
+        self.session(settings="\t\t1.5\tTest DP-1\n", displays=[monitor("DP-1", scale=1.5)])
+        self.c.defaults.write_text('hl.env("GDK_SCALE", user_scale())\n')
+        self.assertFalse(self.c.call("gtk-scale", {"value": 2})["ok"])
+        result = self.keep(self.trial([("DP-1", {"y": 100})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["y"], 100)
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text())["compositor"], "2")
+
+    def test_a_failed_keep_puts_omarchys_saved_choices_back(self):
+        settings = "\t\t1.5\tTest DP-1\n"
+        self.session(settings=settings, displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        self.c.errors.write_text("monitors.lua:3: bad rule")
+        result = self.keep(testing)
+        self.assertEqual(result["state"]["error"], "monitors.lua:3: bad rule")
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_saved_choices_changed_during_the_test_are_left_alone(self):
+        self.session(settings="\t\t1.5\tTest DP-1\n", displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        changed = "\t\t1.25\tTest DP-1\n"
+        self.c.host_settings.write_text(changed)
+        result = self.keep(testing)
+        self.assertEqual(result["state"]["error"], translated(HOST_CHANGED))
+        self.assertEqual(self.c.host_settings.read_text(), changed)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_a_worker_killed_after_saving_gets_omarchys_saved_choices_back(self):
+        settings = "\t\t1.5\tTest DP-1\n\t\t2\tGone\n"
+        self.session(settings=settings, displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})], extra={"TEST_KILL_CALLER": "hyprctl reload"})
+        self.c.call("keep", {"token": testing["state"]["token"]})
+        # Wait for the real writer to publish both revisions before recovery.
+        deadline = time.monotonic() + 6
+        while "hyprctl\treload" not in self.c.calls.read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        reply = self.c.call("status")
+        self.assertEqual(reply["state"]["phase"], "idle")
+        self.assertEqual(
+            reply["state"]["error"],
+            translated("The display test stopped unexpectedly. The previous settings were restored."),
+        )
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_recovery_preserves_a_later_identical_panel_save_after_publication(self):
+        settings = "\t\t1.5\tTest DP-1\n\t\t2\tGone\n"
+        self.session(settings=settings, displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})], extra={"TEST_KILL_CALLER": "hyprctl reload"})
+        self.c.call("keep", {"token": testing["state"]["token"]})
+        deadline = time.monotonic() + 6
+        while "hyprctl\treload" not in self.c.calls.read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        other = self.c.host_settings.with_suffix(".external")
+        other.write_text(self.c.host_settings.read_text())
+        ino = other.stat().st_ino
+        other.replace(self.c.host_settings)
+        state = self.c.wait_phase("idle")["state"]
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), settings)
+        self.assertEqual(self.c.host_settings.stat().st_ino, ino)
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t2\tGone\n")
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+
+    def test_gtk_scale_that_saved_scales_set_is_shown_refused_and_kept(self):
+        self.session(settings="\t\t1\tTest DP-1\n", gtk="1")
+        gtk = self.c.call("status")["gtkScale"]
+        self.assertEqual(gtk, {"base": 1, "value": 1, "error": translated(GTK_MANAGED)})
+        refused = self.c.call("gtk-scale", {"value": 2})
+        self.assertEqual(refused["error"], GTK_MANAGED)
+        # Saving the display removes the last saved scale: GDK_SCALE keeps
+        # the 1 it gave instead of falling back to Omarchy's default 2.
+        result = self.keep(self.trial([("DP-1", {"scale": 1.25})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+        self.assertIn('hl.env("GDK_SCALE", "1")', self.c.config.read_text())
+        self.assertEqual(result["gtkScale"], {"base": 1, "value": 1, "error": ""})
+        self.reload()
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text())["compositor"], "1")
+
+    def test_a_display_whose_scale_another_saved_choice_still_sets_gets_no_gtk_line(self):
+        settings = "\t\t1\tTest DP-1\n\t\t1\tTest DP-2\n"
+        self.session(settings=settings, displays=[monitor("DP-1"), monitor("DP-2", x=1920)], gtk="1")
+        result = self.keep(self.trial([("DP-1", {"y": 100})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t1\tTest DP-2\n")
+        self.assertNotIn("GDK_SCALE", self.c.config.read_text().replace('-- hl.env("GDK_SCALE", "1")', ""))
+        self.assertEqual(result["gtkScale"]["error"], translated(GTK_MANAGED))
+
+    def test_old_host_ignores_leftover_panel_settings(self):
+        self.session(settings="\t\t3\tTest DP-1\n")
+        self.c.defaults.with_name("monitor-settings.lua").unlink()
+        self.c.defaults.unlink()
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 1, "value": 1, "error": ""})
+        self.assertEqual(self.keep(self.trial([("DP-1", {"scale": 2})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t3\tTest DP-1\n")
+
+    def test_panel_scale_appearing_before_worker_start_prevents_runtime_changes(self):
+        self.session(settings="")
+        self.assertTrue(self.c.call("gtk-scale", {"value": 1})["ok"])
+        self.assertTrue(self.c.call("apply", extra={"TEST_SAVE_ON_CONFIGERRORS": "\t\t3\tTest DP-1\n"})["ok"])
+        state = self.c.wait_phase("idle")["state"]
+        self.assertIn(HOST_CHANGED, state["error"])
+        self.assertNotIn("hyprctl\teval", self.c.calls.read_text())
+        self.assertNotIn("dbus-update-activation-environment", self.c.calls.read_text())
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+
+    def test_new_panel_scale_during_gtk_only_trial_cancels_keep(self):
+        self.session(settings="")
+        testing = self.trial(gtk=1)
+        self.c.host_settings.write_text("\t\t3\tTest DP-1\n")
+        state = self.keep(testing)["state"]
+        self.assertIn(HOST_CHANGED, state["error"])
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text())["compositor"], "3")
+
+    def test_duplicate_descriptions_without_workspace_identity_preserve_both_records(self):
+        settings = "\t\t1\tTwin\n\t\t2\tTwin #2\n"
+        self.session(
+            settings=settings,
+            displays=[monitor("DP-1", description="Twin"), monitor("DP-2", description="Twin", x=1920)],
+        )
+        self.assertTrue(self.c.call("patch", {"id": "DP-2", "changes": {"y": 100}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+
+    def test_reused_connector_with_a_unique_replacement_uses_its_own_row(self):
+        self.session(settings="\t\t1\tTest DP-1\n\t\t2\tPrevious\n")
+        self.c.host_settings.with_name("workspaces").write_text("0\tDP-1\tPrevious\n")
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 10})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t2\tPrevious\n")
+
+    def test_numbered_twin_history_needs_a_matching_record_on_a_reused_connector(self):
+        settings = "\t\t1\tTwin\n\t\t2\tTwin #2\n"
+        self.session(settings=settings, displays=[monitor(description="Twin")])
+        self.c.host_settings.with_name("workspaces").write_text("0\tDP-1\tPrevious\n")
+        self.assertTrue(self.c.call("patch", {"id": "desc:Twin", "changes": {"y": 20}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+
+    def test_unresolved_inactive_twins_do_not_own_gtk_or_another_displays_rows(self):
+        twins = "\t\t2\tTwin\n\t\t3\tTwin #2\n"
+        self.session(
+            settings="\t\t1\tTest DP-1\n" + twins,
+            displays=[
+                monitor("DP-1"),
+                monitor("DP-2", description="Twin", disabled=True),
+                monitor("DP-3", description="Twin", mirrorOf="DP-1"),
+            ],
+        )
+        self.assertEqual(self.c.call("status")["gtkScale"]["error"], translated(GTK_MANAGED))
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 10})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+        self.assertTrue(self.c.call("patch", {"id": "DP-2", "changes": {"disabled": False, "x": 1920}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+
+    def test_an_unrelated_position_row_can_be_kept_while_twin_gtk_authority_is_unknown(self):
+        twins = "\t\t2\tTwin #2\n"
+        self.session(
+            settings="\t0x0\t\tTest DP-1\n" + twins,
+            displays=[
+                monitor(),
+                monitor("DP-2", description="Twin", x=1920),
+                monitor("DP-3", description="Twin", disabled=True),
+            ],
+        )
+        self.assertFalse(self.c.call("gtk-scale", {"value": 1})["ok"])
+        self.assertEqual(self.keep(self.trial([("DP-1", {"y": 20})]))["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), twins)
+
+    def test_stock_panel_changes_survive_reverting_another_displays_trial(self):
+        self.session(settings="", displays=[monitor(), monitor("DP-2", x=1920)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        settings = "\t\t1.5\tTest DP-2\n"
+        self.c.host_settings.write_text(settings)
+        rows = self.displays()
+        rows["DP-1"]["y"] = 45
+        rows["DP-2"]["scale"] = 1.5
+        self.c.displays.write_text(json.dumps(list(rows.values())))
+        self.assertTrue(self.c.call("revert", {"token": testing["state"]["token"]})["ok"])
+        self.assertEqual(self.c.wait_phase("idle")["state"]["error"], "")
+        rows = self.displays()
+        self.assertEqual((rows["DP-1"]["scale"], rows["DP-1"]["y"], rows["DP-2"]["scale"]), (1, 45, 1.5))
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+
+    def test_worker_finishes_receipts_without_a_later_command(self):
+        for error in ("", "reload failed"):
+            with self.subTest(error=error):
+                self.session(settings="\t\t1\tTest DP-1\n")
+                testing = self.trial([("DP-1", {"scale": 2})])
+                self.c.errors.write_text(error)
+                pidfd = os.pidfd_open(testing["state"]["workerPid"])
+                try:
+                    poll = select.poll()
+                    poll.register(pidfd, select.POLLIN)
+                    self.assertTrue(self.c.call("keep", {"token": testing["state"]["token"]})["ok"])
+                    self.assertTrue(poll.poll(10000), "worker did not exit")
+                finally:
+                    os.close(pidfd)
+                state = self.c.state_file(testing)
+                self.assertEqual((state["phase"], state["error"]), ("idle", error))
+                for receipt in ("hostReceipt", "configReceipt"):
+                    self.assertNotIn(receipt, state)
+                for file in (self.c.host_settings, self.c.config):
+                    self.assertFalse((file.parent / (".foamy-monitor-" + state["token"])).exists())
+
+    def test_editor_can_finish_writing_the_displaced_file_after_keep(self):
+        self.session(settings="\t\t1\tTest DP-1\n")
+        with self.c.host_settings.open("a") as editor:
+            testing = self.trial([("DP-1", {"scale": 2})])
+            state = self.keep(testing)["state"]
+            editor.write("edit completed after Keep\n")
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), "\t\t1\tTest DP-1\nedit completed after Keep\n")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+
+    def test_keep_reports_an_edited_displacement_with_one_translatable_path(self):
+        self.session(settings="\t\t1\tTest DP-1\n")
+        editor = self.c.directory / "editors-open-inode"
+        os.link(self.c.host_settings, editor)
+        testing = self.trial([("DP-1", {"scale": 2})], extra={"TEST_EDIT_DISPLACED": str(editor)})
+        state = self.keep(testing)["state"]
+        journal = self.c.host_settings.parent / (".foamy-monitor-" + testing["state"]["token"])
+        self.assertEqual(state["errorProblems"], [f"Configuration changed externally; its backup is in {journal}"])
+        self.assertEqual((journal / "swap").read_text(), "later edit on the old inode")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+
+    def test_oversize_trial_leaves_readable_state(self):
+        self.session(config="--" + '"' * (5 << 20))
+        status = self.c.call("status")
+        self.assertTrue(self.c.call("patch", {"id": status["live"][0]["id"], "changes": {"scale": 2}})["ok"])
+        self.assertFalse(self.c.call("apply")["ok"])
+        self.assertEqual(self.c.call("status")["state"]["phase"], "idle")
+
+    def test_dynamic_panel_opt_out_never_enables_gtk_editing(self):
+        for config in (
+            "if false then omarchy_monitor_panel_settings = false end",
+            "local options = { omarchy_monitor_panel_settings = false }",
+            "omarchy_monitor_panel_settings = false\nhl.config({ misc = { vrr = choose() } })",
+            "omarchy_monitor_panel_settings = false\nomarchy_monitor_panel_settings = true",
+            "omarchy_monitor_panel_settings = false or true",
+            "local x,\nomarchy_monitor_panel_settings = false",
+            "local getters = {}\ngetters.\nomarchy_monitor_panel_settings = false",
+        ):
+            with self.subTest(config=config):
+                self.session(config=config, settings="\t\t1\tTest DP-1\n")
+                self.assertFalse(self.c.call("gtk-scale", {"value": 2})["ok"])
+
+    def test_monitors_lua_that_turns_omarchys_choices_off_leaves_them_alone(self):
+        config = OMARCHY46_CONFIG + "omarchy_monitor_panel_settings = false\nhl.config({ misc = { vrr = 2 } })\n"
+        settings = "\t\t1.5\tTest DP-1\n"
+        self.session(config=config, settings=settings)
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 2, "value": 2, "error": ""})
+        result = self.keep(self.trial([("DP-1", {"scale": 2})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
 
 
 if __name__ == "__main__":

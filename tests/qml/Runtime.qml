@@ -340,7 +340,7 @@ ShellRoot {
     eq(keysLooks(view.itemFor("tabs")).length, 1, "j: the tab with the cursor draws the keys' border")
     view.moveRequested(1, 0)
     eq(view.activeTab, "Display", "l moves along the tabs and opens none")
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     eq(view.activeTab, "Advanced", "Enter opens the tab l moved to")
     eq(view.cursorKey, "tabs", "the cursor stays on the tab row")
     view.moveRequested(0, 1)
@@ -358,7 +358,7 @@ ShellRoot {
     eq(view.activeTab, "Wireless", "w opens Wireless")
     eq(keysLooks(view.itemFor("tabs")).length, 1, "w: the tab row draws the keys' border")
     // The row's cursor follows: Enter on the row keeps Wireless open.
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     eq(view.activeTab, "Wireless", "w puts the tab row's cursor on Wireless")
     eq(shell.service.wirelessWanted, true, "the Wireless tab wants a scan")
     view.setTab("Display")
@@ -416,7 +416,7 @@ ShellRoot {
     view.moveRequested(1, 0)
     view.moveRequested(1, 0)
     shell.runsBefore = before
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     eq(view.moving, "", "Enter drops it")
     eq(view.LayoutMirroring.enabled, shell.lang === "ar", "popup body mirrors in RTL only")
     var bRow = view.itemFor("brightness")
