@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The popup's buttons under a real pointer and the keys
-(tests/qml/Buttons.qml), offscreen on Omarchy 4.5 with the foamy-kit
+(tests/qml/Buttons.qml), offscreen on the selected Omarchy shell with the foamy-kit
 harness and the fake hyprctl, brightness and gsettings of tests/fakebin.py,
 in the dark and light themes. See the scene for what it checks.
 
@@ -14,14 +14,14 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import fakebin  # noqa: E402
-import runtime  # noqa: E402  (sets the 4.5 host and imports the harness)
+import runtime  # noqa: E402  (imports the kit harness)
 
 harness = runtime.harness
 
 
 def run(theme):
     r = harness.Run(
-        "4.5",
+        harness.test_host(),
         (HERE / "qml/Buttons.qml").read_text(),
         plugin=runtime.PLUGIN,
         theme=theme,
@@ -53,7 +53,7 @@ def run(theme):
     ]
     failures += [f"ran a host command: {line}" for line in r.host_commands()]
     ok = "FOAMY DONE" in log and not failures
-    print(f"{'PASS' if ok else 'FAIL'} buttons 4.5 en {theme}: {result}")
+    print(f"{'PASS' if ok else 'FAIL'} buttons {r.host_name} en {theme}: {result}")
     if not ok:
         print("\n".join("    " + line for line in (failures or log.splitlines()[-40:])))
         print(f"    log kept at {r.base}")

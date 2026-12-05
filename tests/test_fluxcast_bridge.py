@@ -39,6 +39,7 @@ TEMPLATES = (
     "Could not start FluxCast: %1",
     "Could not restore displays: %1",
     "Could not restore GTK scale: %1",
+    "Could not set GTK scale in Hyprland: %1",
     "Configuration changed externally; its backup is in %1",
 )
 

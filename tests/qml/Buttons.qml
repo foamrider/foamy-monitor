@@ -269,9 +269,11 @@ ShellRoot {
   function trialA() {
     view.selectMonitor(service.transaction.draft[1].id)
     view.toggleDisplay()
+    // The change reveals the footer: Save gets its geometry with the layout.
     until(function () {
-      return service.changeCount === 1 && displayIdle()
-    }, "fixture: one change to save", trialB)
+      var save = button(view, view.tr("Save"))
+      return service.changeCount === 1 && displayIdle() && save !== null && save.width > 0 && save.height > 0
+    }, "fixture: one change to save, laid out", trialB)
   }
   // The fake hyprctl can't take an apply (the helper reverts it), so Save
   // is checked by the command it sends; the trial then comes through the

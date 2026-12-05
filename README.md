@@ -11,7 +11,7 @@ casting for the Omarchy bar.
 omarchy plugin add https://github.com/foamrider/foamy-monitor.git --enable
 ```
 
-Requires Omarchy 4.5. It replaces the stock Display widget (`omarchy.monitor`), so use one display
+Requires Omarchy 4.5 or 4.6. It replaces the stock Display widget (`omarchy.monitor`), so use one display
 plugin at a time and disable any older local replacement.
 
 Requires Hyprland, `gsettings` (cursor size) and Omarchy's
@@ -46,7 +46,9 @@ Optional, for wireless casting: FluxCast (`fluxcast-git`) and FFmpeg
 **Save** starts a 15-second trial. Choose **Keep settings** to write
 `~/.config/hypr/monitors.lua`, or **Revert** (or Esc) to restore the previous
 configuration. The trial also reverts when it times out or a display is
-unplugged. Brightness, text size and cursor size apply immediately.
+unplugged. Revert reads the current display settings and restores trial fields
+that still hold the tested values. Independent edits on other displays stay
+active. Brightness, text size and cursor size apply immediately.
 
 ### Keyboard
 
@@ -85,8 +87,14 @@ display has no brightness control).
   reloads, and when its helper is killed (it runs with a parent-death signal).
 - A display trial runs in its own detached process, so it still reverts on
   its timeout when the shell reloads or quits mid-trial. If that process is
-  killed (or crashes) before it reverts, the panel's next refresh restores
-  the previous settings and says so.
+  killed (or crashes) before it reverts, the panel's next refresh runs
+  recovery and reports any settings it could not restore. A display mode
+  includes resolution and refresh rate. Scaling or moving an enabled display
+  keeps the draft positions without reapplying the other displays’ modes.
+  If the worker dies before it reads back that mode, recovery keeps an
+  unexpected live mode and reports it.
+  Once a readback is saved, recovery can undo the recorded mode while
+  preserving a later mode selected by another client.
 
 ### monitors.lua
 
@@ -100,11 +108,69 @@ keeps `scale = omarchy_monitor_scale`, so `omarchy hyprland monitor scaling`
 and the stock scale buttons still reach it; a scale you pick in this panel is
 saved as a number for that display.
 
+On Omarchy 4.6 the display panel saves choices by physical monitor in
+`~/.local/state/omarchy/monitors/settings`. Hyprland applies those choices
+after monitors.lua on reload and when a monitor arrives. Keep removes just
+the saved rows for the edited displays, then publishes monitors.lua. This
+order also applies to automatic reloads. When a saved row supplied a
+scale, Keep writes the effective numeric scale into that display's rule.
+Identical displays need distinct workspace identities before Keep can use
+their saved rows. Disabled and mirrored displays do not decide GTK scale.
+A replacement with a unique description gets its own identity on a reused
+connector. A standalone `omarchy_monitor_panel_settings = false`
+leaves control with monitors.lua. Omarchy 4.5 ignores leftover panel state.
+
+Keep stores the previous files in the helper's state directory as
+`monitors.lua.backup` and `omarchy-monitor-settings.backup`. Each changed
+file is exchanged with a prepared revision. Recovery checks its inode and
+contents before restoring the displaced file. The trial worker removes its
+journal after recording the result. If an editor still holds the previous
+file open for writing, its journal entry stays available for later edits.
+If another save prevents
+automatic recovery, the error gives the path of a private directory beside
+the affected file containing the retained revisions.
+
+Without a GTK scale in monitors.lua, the GTK scale is Omarchy's default from
+`default/hypr/monitors.lua` (2 on Omarchy 4.6; GTK's own 1 on 4.5), so
+choosing 1 writes `hl.env("GDK_SCALE", "1")`. While a connected display has
+a scale saved by Omarchy, Omarchy sets `GDK_SCALE` from the lowest display
+scale after monitors.lua: the panel shows that value and does not change it.
+When Keep removes the last such scale, it writes that value to monitors.lua,
+so `GDK_SCALE` does not change.
+
 Saving GTK scale updates `GDK_SCALE` in the Hyprland and D-Bus/systemd user
-environments. The plugin uses `systemctl --user show-environment` to preserve
-the previous value and `systemctl --user unset-environment GDK_SCALE` when a
-rollback must restore an unset value. These operations affect the user session;
-they do not manage system services or require administrator privileges.
+environments. The plugin reads the session value from the systemd manager's
+`Environment` property (`busctl --user --json=short get-property`), which gives
+it exactly as it is, to preserve the previous value, and uses
+`systemctl --user unset-environment GDK_SCALE` when a rollback must restore an
+unset value. A rollback restores `GDK_SCALE` only when the trial is on record
+as having written it and the session still holds the trial's value, so a value
+set elsewhere in the meantime stays; a trial does not write a value the session
+already holds. Hyprland's copy cannot be read, so its configuration stands for
+it: after a trial with a GTK change ends (Keep, Revert, timeout or recovery),
+Hyprland gets the GTK scale in monitors.lua (the saved value after Keep, the
+previous one otherwise), unless the session ends on a value other than the one
+it held when the trial started (another program set it): then Hyprland gets
+that value. When Hyprland refuses the value, the next panel command sets it,
+from monitors.lua as it is then.
+These operations affect the user session; they do not manage system services
+or require administrator privileges.
+
+Known limits; most need another program to change `GDK_SCALE` within a short
+window, many of them while the trial's process dies:
+
+- The systemd user environment has no compare-and-set: a change between the
+  plugin's read and its write is overwritten.
+- A program that sets exactly the trial's value at any time during the
+  preview, or while a rollback runs, cannot be told from the trial: the
+  rollback puts the previous value back over it.
+- A state file that cannot be read leaves the session and Hyprland on the
+  trial's value, with nothing to repair or report it. (A state file locked
+  for more than 5 s is repaired by the recovery.)
+- Hyprland's copy of the value cannot be read, so a change made only there is
+  not seen; the session value stands for both.
+- A takeover of the trial after the session write is not handled inside the
+  trial's process; commands take over a trial only under its lock.
 
 ## Language
 
@@ -218,8 +284,8 @@ qemu-user can run it.
 The helper tests run this machine's `bin/<arch>/foamy-monitor-helper`;
 `FOAMY_HELPER='["/abs/path/bin/aarch64/foamy-monitor-helper"]'` picks another
 (aarch64 runs through qemu-user binfmt). They put only fake `hyprctl`,
-`systemctl`, `dbus-update-activation-environment`, `fluxcast` and `ffmpeg`
-on PATH, with temp HOME/XDG dirs; the runtime tests put fake `hyprctl`,
+`systemctl`, `busctl`, `dbus-update-activation-environment`, `fluxcast` and
+`ffmpeg` on PATH, with temp HOME/XDG dirs; the runtime tests put fake `hyprctl`,
 brightness, `gsettings`, `omarchy-display-text-size`, FluxCast and `ffmpeg`
 commands, and a `bash` that logs each helper run, first on PATH. Nothing reaches the live
 session, the displays or a wireless receiver. The runtime tests use the foamy-kit

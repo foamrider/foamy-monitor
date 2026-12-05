@@ -14,6 +14,8 @@ use crate::py;
 
 const CONTROL: [&str; 5] = ["if", "for", "while", "repeat", "function"];
 const SCALE_LOCAL: &str = "omarchy_monitor_scale";
+/// A byte span in the source.
+pub type Span = (usize, usize);
 const GTK_LOCAL_ERROR: &str = "GTK scale must use a standalone local whole number without reassignments or other uses in monitors.lua";
 
 /// A token: its text and byte span in the source.
@@ -220,16 +222,42 @@ fn gtk_scale_local(
     Ok((whole_number(&source[span.0..span.1])?, span))
 }
 
-/// The GTK scale monitors.lua sets (1 without a setting) and the span of
-/// its literal, for an update in place.
-pub fn gtk_scale_setting(source: &str) -> Result<(u64, Option<(usize, usize)>), String> {
+/// A single literal key. Escaped or computed keys can name GDK_SCALE too,
+/// so an unrecognized key prevents any write based on this configuration.
+fn env_key(token: &str) -> Option<&str> {
+    if let Some(rest) = token.strip_prefix('[') {
+        let width = rest.find('[')? + 2;
+        let body = token.get(width..token.len().checked_sub(width)?)?;
+        let key = body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix(['\r', '\n']))
+            .unwrap_or(body);
+        // The text reader turns Lua's LF-CR newline into two line breaks.
+        // A second leading newline makes the original key ambiguous.
+        return (!key.starts_with(['\r', '\n'])).then_some(key);
+    }
+    let quote = token.chars().next()?;
+    if !matches!(quote, '\'' | '"') || token.contains('\\') {
+        return None;
+    }
+    token.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+/// The GTK scale a monitors.lua sets (None without a setting) and the span
+/// of its literal, for an update in place.
+pub fn gtk_scale_setting(source: &str) -> Result<Option<(u64, Span)>, String> {
     let tokens = code_tokens(source);
     let texts: Vec<&str> = tokens.iter().map(|t| t.text).collect();
     let mut found = Vec::new();
-    for i in 0..tokens.len().saturating_sub(4) {
-        if texts[i..i + 4] != ["hl", ".", "env", "("]
-            || !matches!(texts[i + 4], "\"GDK_SCALE\"" | "'GDK_SCALE'")
-        {
+    for i in 0..tokens.len().saturating_sub(3) {
+        if texts[i..i + 4] != ["hl", ".", "env", "("] {
+            continue;
+        }
+        let key = texts.get(i + 4).and_then(|token| env_key(token));
+        if key.is_none() || texts.get(i + 5) != Some(&",") {
+            return Err("Use a literal environment key in hl.env in monitors.lua".into());
+        }
+        if key != Some("GDK_SCALE") {
             continue;
         }
         let prefix = &source[line_start(source, tokens[i].start)..tokens[i].start];
@@ -263,25 +291,28 @@ pub fn gtk_scale_setting(source: &str) -> Result<(u64, Option<(usize, usize)>), 
     if found.len() > 1 {
         return Err("Remove duplicate GDK_SCALE settings from monitors.lua".into());
     }
-    Ok(found
-        .first()
-        .map_or((1, None), |&(value, span)| (value, Some(span))))
+    Ok(found.first().copied())
 }
 
 /// monitors.lua with the GTK scale set to `scale` (1..=4, an int): the
 /// literal is replaced in place, or an `hl.env` call is appended.
 pub fn update_gtk_scale(source: &str, scale: &Value) -> Result<String, String> {
-    let valid = match scale {
-        Value::Number(n) if !n.is_f64() => n.as_i64().is_some_and(|v| (1..=4).contains(&v)),
-        _ => false,
+    let value = match scale {
+        Value::Number(n) if !n.is_f64() => n.as_u64().filter(|v| (1..=4).contains(v)),
+        _ => None,
     };
-    if !valid {
-        return Err("GTK scale must be 1, 2, 3, or 4".into());
-    }
-    let text = py::to_str(scale);
-    let (_, span) = gtk_scale_setting(source)?;
-    Ok(match span {
-        Some((a, b)) => {
+    set_gtk_scale(
+        source,
+        value.ok_or_else(|| "GTK scale must be 1, 2, 3, or 4".to_owned())?,
+    )
+}
+
+/// monitors.lua with the GTK scale set to `value`: the literal is replaced
+/// in place, or an `hl.env` call is appended.
+pub fn set_gtk_scale(source: &str, value: u64) -> Result<String, String> {
+    let text = value.to_string();
+    Ok(match gtk_scale_setting(source)? {
+        Some((_, (a, b))) => {
             // Keep Omarchy's numeric local and its tostring call as they are.
             let value = if matches!(source.as_bytes()[a], b'"' | b'\'') {
                 lua_string(&text)
@@ -555,8 +586,33 @@ fn rule(values: &[(&str, String)]) -> String {
 }
 
 /// A runtime rule for `hyprctl eval` (connector names).
-pub fn monitor_rule(monitor: &Map<String, Value>) -> Result<String, String> {
-    Ok(rule(&rule_fields(monitor, false, &[], false)?))
+pub fn monitor_rule(
+    monitor: &Map<String, Value>,
+    before: Option<&Map<String, Value>>,
+    hold_position: bool,
+) -> Result<Option<String>, String> {
+    let mut fields = rule_fields(monitor, false, &[], false)?;
+    if let Some(before) = before {
+        // Leaving a disabled or mirrored state needs the independent layout.
+        let activates = !py::truthy(field(monitor, "disabled"))
+            && (py::truthy(field(before, "disabled"))
+                || (py::truthy(field(before, "mirrorOf"))
+                    && !py::truthy(field(monitor, "mirrorOf"))));
+        if activates {
+            return Ok(Some(rule(&fields)));
+        }
+        let previous = rule_fields(before, false, &[], false)?;
+        // During a trial, a scale change can move another auto-positioned output.
+        fields.retain(|entry| {
+            entry.0 == "output"
+                || (hold_position && entry.0 == "position")
+                || !previous.contains(entry)
+        });
+        if fields.len() == 1 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(rule(&fields)))
 }
 
 /// monitors.lua with literal rules for the `edited` monitors rewritten in
@@ -568,13 +624,16 @@ pub fn update_config(
     edited: &[Map<String, Value>],
     all: &[Map<String, Value>],
     base: &[Map<String, Value>],
+    scaled_connectors: &HashSet<&str>,
 ) -> Result<String, String> {
     let all = if all.is_empty() { edited } else { all };
     let (has_local, local_scale) = monitor_scale_local(source);
     let follows_local =
         |monitor: &Map<String, Value>, existing: Option<&str>| -> Result<bool, String> {
             // Keep a display on Omarchy's scale knob unless this save changes its scale.
-            if !has_local {
+            if !has_local
+                || scaled_connectors.contains(field(monitor, "name").as_str().unwrap_or_default())
+            {
                 return Ok(false);
             }
             if let Some(knob) = local_scale {
@@ -854,6 +913,7 @@ mod tests {
             std::slice::from_ref(&dp),
             std::slice::from_ref(&dp),
             &[],
+            &HashSet::new(),
         )
         .unwrap();
         assert_eq!(

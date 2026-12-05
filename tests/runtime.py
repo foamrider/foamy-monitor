@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load Foamy Monitor offscreen on Omarchy 4.5
+"""Load Foamy Monitor offscreen on the selected Omarchy shell
 with the foamy-kit harness: isolated HOME/XDG/runtime dirs, no Wayland or
 Hyprland, and fake hyprctl/brightness/gsettings/text-size script/FluxCast/
 ffmpeg and a logging bash on a PATH without Omarchy's scripts
@@ -11,8 +11,7 @@ commands, that the stop of a stubborn scan met a FluxCast that ignored it,
 and that the teardown stopped the running cast.
 
 FOAMY_KIT (default ~/GitHub/Personal/foamy-kit) provides the harness.
-The host is Omarchy 4.5: FOAMY_HOST_45, else $OMARCHY_TEST_ROOT/shell, else
-the installed /usr/share/omarchy/shell."""
+The kit selects the configured test shell or the installed Omarchy release."""
 
 import json
 import os
@@ -27,10 +26,6 @@ import fakebin  # noqa: E402
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
 if not (KIT / "preview/harness.py").exists():
     raise SystemExit(f"foamy-kit harness not found at {KIT} (set FOAMY_KIT)")
-# Omarchy 4.5 only by default; set before the harness reads its hosts.
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
 
@@ -226,7 +221,7 @@ def run(host, lang, theme="dark"):
         failures.append("the unkillable FluxCast survived SIGKILL escalation")
     ok = "FOAMY DONE" in log and not failures
     print(
-        f"{'PASS' if ok else 'FAIL'} runtime {host} {lang} {Path(theme).stem}: {result}; "
+        f"{'PASS' if ok else 'FAIL'} runtime {r.host_name} {lang} {Path(theme).stem}: {result}; "
         f"{jobs} brightness jobs, max {depth} at once"
     )
     if not ok:
@@ -244,7 +239,8 @@ if __name__ == "__main__":
     dim_red = KIT / "tests/fixtures/themes/dim-red.toml"
     if not dim_red.is_file():
         raise SystemExit(f"the dim-red theme is missing at {dim_red} (update FOAMY_KIT)")
-    cases = [("4.5", "en", "dark"), ("4.5", "ar", "dark"), ("4.5", "en", dim_red), ("4.5", "en", "light")]
+    host = harness.test_host()
+    cases = [(host, "en", "dark"), (host, "ar", "dark"), (host, "en", dim_red), (host, "en", "light")]
     if len(sys.argv) > 1:
         cases = [c for c in cases if c[0] in sys.argv[1:] or f"{c[0]}/{c[1]}" in sys.argv[1:]]
     results = [run(host, lang, theme) for host, lang, theme in cases]

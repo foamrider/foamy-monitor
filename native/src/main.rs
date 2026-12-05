@@ -29,9 +29,15 @@
 //!   `errorProblems`: see below), `revision` +1 per write, `gtkScale`, and
 //!   during a trial `token`, `decision`, `deadline` (epoch seconds),
 //!   `snapshot`, `configBefore`, `configAfter`, `monitorChanges`,
-//!   `gtkEnvironmentBefore`, `workerPid`; of those, `snapshot`,
-//!   `configBefore`, `configAfter` and `gtkEnvironmentBefore` are not shown
-//!   in replies), `monitors.lua.backup` (0600, written before Keep saves),
+//!   `gtkEnvironmentBefore`, `gtkEnvironmentStep`, `workerPid`, and from a
+//!   GTK trial's apply until the compositor got its value
+//!   `gtkCompositor` (`configured`, `before`; see below), and `errorUnseen`
+//!   from a trial's end with an error until a reply shows it; of those,
+//!   `snapshot`, `configBefore`, `configAfter`, `gtkEnvironmentBefore`,
+//!   `gtkEnvironmentStep`, `gtkCompositor` and `errorUnseen` are not shown
+//!   in replies; the
+//!   end of a trial removes `gtkEnvironmentStep`), `monitors.lua.backup` (0600, written
+//!   before Keep saves),
 //!   and the `flock` files `state.lock` (every action and worker step) and
 //!   `trial.lock` (the worker), each acquired within a 5 s deadline.
 //! - Displays: `hyprctl monitors all -j` (each tool run has a 5 s deadline,
@@ -57,8 +63,32 @@
 //!   keeps `scale = omarchy_monitor_scale` when Omarchy's knob drives the
 //!   catch-all rule. The GTK scale is one standalone `hl.env("GDK_SCALE",
 //!   "<n>")` or `tostring(<local>)` of a single-use `local <name> = <n>`.
+//! - Omarchy 4.6 (see `omarchy.rs`): `$OMARCHY_PATH/default/hypr/monitors.lua`
+//!   (default `/usr/share/omarchy`) gives the GTK scale without a setting in
+//!   monitors.lua (its literal `GDK_SCALE`, else 1), and Omarchy's saved
+//!   display choices, `$XDG_STATE_HOME/omarchy/monitors/settings` (default
+//!   `~/.local/state`; read as it is, at most 16 MiB, never a symlink),
+//!   apply after monitors.lua unless monitors.lua sets
+//!   `omarchy_monitor_panel_settings = false`. While a connected, enabled,
+//!   unmirrored display has a saved scale there, the GTK scale is
+//!   Omarchy's (the lowest scale, rounded, at least 1), `gtkScale.error` is
+//!   "GTK scale follows the display scales that Omarchy saved" and a GTK
+//!   change is refused. Apply records the edited displays' remaining panel
+//!   settings and fingerprints the configuration and host inputs. Keep
+//!   exchanges panel settings first, then monitors.lua, so an automatic
+//!   reload sees both. Each displaced inode stays in a private journal until
+//!   the outcome is recorded. Rollback and dead-worker recovery use the
+//!   recorded receipt and pinned inode to distinguish external saves, even
+//!   those with identical text. Conflicts retain the displaced revisions.
+//!   Without the loader, leftover panel state is ignored (Omarchy 4.5).
+//! - The session's `GDK_SCALE` is read from `busctl --user --json=short
+//!   get-property org.freedesktop.systemd1 /org/freedesktop/systemd1
+//!   org.freedesktop.systemd1.Manager Environment` (`{"type":"as",
+//!   "data":[…]}`; any other shape is an error), exactly as it is.
 //! - `apply` refuses a symlinked monitors.lua and `hyprctl configerrors`
-//!   output, stores the trial (phase applying, a uuid4-hex token) and
+//!   output, stores the trial (phase applying, a uuid4-hex token; for a GTK
+//!   change the session value as `gtkEnvironmentBefore` and `gtkCompositor`
+//!   with the configuration's GTK scale and that value) and
 //!   starts the worker: this binary as `worker --token <token>` in a **new
 //!   session**, standard streams on /dev/null and every inherited
 //!   descriptor closed, so it outlives the caller (no parent-death signal).
@@ -66,34 +96,73 @@
 //!   error before the trial starts prints the JSON error, exit 1) applies
 //!   the draft with one `hyprctl eval "hl.monitor({…}); …"` (sources, then
 //!   mirrors, then disabled outputs), waits up to 4 s for `hyprctl
-//!   monitors` to show it, applies a GTK scale with `hyprctl eval
-//!   'hl.env("GDK_SCALE", "<n>")'` and `dbus-update-activation-environment
-//!   --systemd GDK_SCALE=<n>`, then tests for 15 s (phase testing): every
+//!   monitors` to show it, then reads the session's `GDK_SCALE` again and,
+//!   unless it holds the trial's value already, records
+//!   `gtkEnvironmentStep` "intent" (with that value as
+//!   `gtkEnvironmentBefore`), runs `dbus-update-activation-environment
+//!   --systemd GDK_SCALE=<n>` and records "written" (each step only while
+//!   the state holds the worker's token, waiting at most 5 s for
+//!   `state.lock`; no step, no write); the compositor follows with
+//!   `hyprctl eval 'hl.env("GDK_SCALE", "<n>")'`. It then tests for 15 s
+//!   (phase testing): every
 //!   150 ms it reads the decision and the outputs; a disconnect, Revert,
 //!   SIGTERM/SIGINT or the deadline reverts. Keep writes the backup and
 //!   monitors.lua (atomic, its mode kept), runs `hyprctl reload` (`reload
 //!   config-only` for a GTK-only change) and `hyprctl configerrors`, and
-//!   checks the outputs again. Reverting restores monitors.lua if Keep had
-//!   written it (and it is unchanged since), the snapshot through `hyprctl
-//!   eval` (the built-in panel or first output when none would be enabled),
+//!   checks the outputs again; for a GTK change the compositor then gets its
+//!   target (see below; a failure fails the Keep). Reverting restores monitors.lua if
+//!   Keep had written it (and it is unchanged since), the snapshot through
+//!   `hyprctl eval` (the built-in panel or first output when none would be
+//!   enabled),
 //!   the GTK scale and `GDK_SCALE` in the user environment (`systemctl
-//!   --user unset-environment GDK_SCALE` when it was unset; the previous
-//!   value came from `systemctl --user show-environment`).
+//!   --user unset-environment GDK_SCALE` when it was unset). The session
+//!   value goes back (step "restoring" first, "emptied" after the empty
+//!   value before an unset, so a restore cut short is finished) only when
+//!   the step is "written" or "restoring" and the session value, read just
+//!   before, is the trial's; under "emptied" an empty value is unset.
+//!   "intent" with the trial's value shown, or "restoring" with an empty
+//!   value, adds a problem instead. Any other value stays. Then, for a GTK
+//!   change, the compositor gets its target: the session value when it is
+//!   non-empty and differs from `gtkCompositor.before`, else the
+//!   configuration's GTK scale as monitors.lua holds it at that moment (the
+//!   saved one after Keep; the trial's base when the file has no setting;
+//!   no write and a problem when the file cannot be read or interpreted);
+//!   its own value cannot be read. When that `hl.env` call fails ("Could
+//!   not set GTK scale in Hyprland: …"), `gtkCompositor` stays after the
+//!   trial ends, and the next action that runs no recovery, while no trial
+//!   runs, tries it again the same way. Success removes the record and that
+//!   problem and saves the state at once; a failure (a failed session read
+//!   as "Could not restore GTK scale: …") sets `error` after the action
+//!   when it leaves none and keeps that record. A display-only trial makes no `hl.env` call and
+//!   keeps an earlier trial's record; `apply` of a GTK change replaces it,
+//!   and puts it back when the worker does not start. A trial state
+//!   without `gtkCompositor` (started by the version before it) reverts as
+//!   that version did: with no recorded step, the trial's value goes back,
+//!   and an empty value is unset when the value before was unset;
+//!   `gtkEnvironmentBefore` stands for the session at apply.
 //! - A trial that reverted goes idle with `error`: the reason it ended
 //!   (empty for Revert, the deadline or a stop signal), then each problem of
 //!   the revert ("Could not restore displays: …", "Could not restore GTK
-//!   scale: …", "Configuration changed externally; its backup is in …"),
+//!   scale: …", "Could not set GTK scale in Hyprland: …", "GTK scale was not
+//!   restored because another program may have set it", "Configuration
+//!   changed externally; its backup is in …"),
 //!   joined by spaces. `errorReason` (a string) and `errorProblems` (a list
 //!   of strings) hold the same texts apart, so the panel can translate each;
 //!   a command that clears `error` removes them.
 //! - A worker that died without reverting (SIGKILL, a crash): every action
 //!   first checks an active trial's `workerPid`. When /proc no longer shows
 //!   that pid running `worker --token <token>` and `trial.lock` is free,
-//!   the action runs the revert itself (monitors.lua only while it holds
-//!   `configAfter`), goes idle with the reason "The display test stopped
+//!   the action runs the revert itself (files using their exchange receipts,
+//!   the GTK scale on the same terms as above), goes idle
+//!   with the reason "The display test stopped
 //!   unexpectedly. The previous settings were restored." (with problems:
 //!   "The display test stopped unexpectedly." and the problems) and
 //!   carries on.
+//! - The error that a trial's end leaves (worker or recovery) stays in the
+//!   first reply after it, whatever the action. A failed action's error
+//!   reply carries `state` (as replies show it) when the command changed
+//!   the state (a recovery, a compositor retry) or the state holds such an
+//!   error.
 //!
 //! ## FluxCast bridge
 //!
@@ -140,13 +209,16 @@
 
 use std::ffi::OsString;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use foamy_helper::json::{self, Failure};
 use serde_json::{Value, json};
 
 mod display;
+mod exchange;
 mod fluxcast;
 mod lua;
+mod omarchy;
 mod py;
 
 const USAGE: &str = "usage: foamy-monitor-helper {status,patch,discard,apply,keep,revert,worker,gtk-scale} [--token TOKEN]\n       \
@@ -250,9 +322,23 @@ fn display_main(action: &str, rest: &[OsString]) -> ExitCode {
             }
         };
     }
+    // A failed action that ran a recovery also sends the state it left.
+    let shown = Arc::new(Mutex::new(None));
+    let failed = Arc::clone(&shown);
     json::run(
-        || display::run_action(action).map_err(Failure::new),
-        |failure: &Failure| json!({"ok": false, "error": failure.message}),
+        move || {
+            display::run_action(action).map_err(|error| {
+                *failed.lock().unwrap_or_else(PoisonError::into_inner) = error.state;
+                Failure::new(error.message)
+            })
+        },
+        move |failure: &Failure| {
+            let mut reply = json!({"ok": false, "error": failure.message});
+            if let Some(state) = shown.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                reply["state"] = state;
+            }
+            reply
+        },
     )
 }
 
