@@ -589,14 +589,25 @@ fn rule(values: &[(&str, String)]) -> String {
 pub fn monitor_rule(
     monitor: &Map<String, Value>,
     before: Option<&Map<String, Value>>,
+    hold_position: bool,
 ) -> Result<Option<String>, String> {
     let mut fields = rule_fields(monitor, false, &[], false)?;
-    // Enabling an output also installs the mode and layout it will start with.
-    if let Some(before) = before
-        && (!py::truthy(field(before, "disabled")) || py::truthy(field(monitor, "disabled")))
-    {
+    if let Some(before) = before {
+        // Leaving a disabled or mirrored state needs the independent layout.
+        let activates = !py::truthy(field(monitor, "disabled"))
+            && (py::truthy(field(before, "disabled"))
+                || (py::truthy(field(before, "mirrorOf"))
+                    && !py::truthy(field(monitor, "mirrorOf"))));
+        if activates {
+            return Ok(Some(rule(&fields)));
+        }
         let previous = rule_fields(before, false, &[], false)?;
-        fields.retain(|entry| entry.0 == "output" || !previous.contains(entry));
+        // During a trial, a scale change can move another auto-positioned output.
+        fields.retain(|entry| {
+            entry.0 == "output"
+                || (hold_position && entry.0 == "position")
+                || !previous.contains(entry)
+        });
         if fields.len() == 1 {
             return Ok(None);
         }

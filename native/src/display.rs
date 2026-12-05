@@ -688,7 +688,7 @@ fn reconcile(state: &mut State, live: &[Monitor]) -> Result<(), String> {
 
 /// Enables sources before mirrors and disables outputs last, in one
 /// `hyprctl eval`.
-fn apply(list: &[Monitor], previous: &[Monitor]) -> Result<(), String> {
+fn apply(list: &[Monitor], previous: &[Monitor], hold_positions: bool) -> Result<(), String> {
     let mut ordered: Vec<&Monitor> = list.iter().collect();
     ordered.sort_by_key(|m| {
         (
@@ -702,7 +702,7 @@ fn apply(list: &[Monitor], previous: &[Monitor]) -> Result<(), String> {
             let before = previous
                 .iter()
                 .find(|row| get(row, "name") == get(m, "name"));
-            lua::monitor_rule(m, before).transpose()
+            lua::monitor_rule(m, before, hold_positions && enabled(m)).transpose()
         })
         .collect::<Result<_, _>>()?;
     if rules.is_empty() {
@@ -820,11 +820,23 @@ fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> R
             let live_is_original = same_mode(live, before);
             let restore_mode = (requested_mode && live_is_requested)
                 || (edited && observed.is_some_and(|row| same_mode(row, live)));
+            // A disabled or mirrored readback does not describe the independent
+            // output's own mode and layout. Re-enable it from the trial snapshot.
+            let reenable = enabled(before)
+                && !enabled(tried)
+                && get(tried, "disabled") == get(live, "disabled")
+                && (py::truthy(get(tried, "disabled"))
+                    || get(tried, "mirrorOf") == get(live, "mirrorOf"));
             ambiguous |= matches!(step, MonitorStep::Applying)
                 && edited
+                && !reenable
                 && !live_is_requested
                 && !live_is_original;
             for k in EDITABLE {
+                if reenable {
+                    target.insert(k.into(), get(before, k).clone());
+                    continue;
+                }
                 if MODE.contains(&k) {
                     if restore_mode {
                         target.insert(k.into(), get(before, k).clone());
@@ -889,7 +901,7 @@ fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> R
         previous.clear();
     }
     if !restore.is_empty() {
-        apply(&restore, &previous)?;
+        apply(&restore, &previous, false)?;
         wait_verified(&restore, 4)?;
     }
     if ambiguous {
@@ -1296,7 +1308,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             record_trial(store, token, vec![("monitorStep", "applying".into())])?;
             monitor_step = MonitorStep::Applying;
             // A scale or position change must not recommit an unrelated mode.
-            apply(proposed, &snapshot)?;
+            apply(proposed, &snapshot, true)?;
             let mut first = live_monitors()?;
             if !verify(proposed, &first)? {
                 // Rollback compares only editable values on the same output.

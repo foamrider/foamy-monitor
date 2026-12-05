@@ -172,6 +172,7 @@ elif args[0] in ('eval','reload'):
         environment['compositor']=re.sub(r'\\(.)',r'\1',gtk[1])
         env_path.write_text(json.dumps(environment))
     monitor_source='' if args==['reload','config-only'] else source
+    positioned=set()
     for body in re.findall(r'hl\.monitor\(\{(.*?)\}\)',monitor_source,re.S):
         values={}
         for key, raw in re.findall(r'(\w+)\s*=\s*("(?:\\.|[^"\\])*"|true|false|[\d.eE+-]+)',body):
@@ -181,12 +182,16 @@ elif args[0] in ('eval','reload'):
         target=values.get('output','')
         for row in rows:
             if target not in (row['name'],'desc:'+row['description']): continue
+            if os.environ.get('TEST_DORMANT_MODE') and 'mode' not in values:
+                if (row['disabled'] and values.get('disabled') is False) or (row['mirrorOf'] and values.get('mirror')==''):
+                    row['refreshRate']=120.0
             if 'mode' in values:
                 mode=re.fullmatch(r'(\d+)x(\d+)@([\d.]+)',values['mode'])
                 row.update(width=int(mode[1]),height=int(mode[2]),refreshRate=float(mode[3]))
                 if args[0]=='eval' and target==os.environ.get('TEST_SUBSTITUTE_MODE_ON'):
                     row['refreshRate']=120.0
             if 'position' in values:
+                positioned.add(row['name'])
                 x,y=values['position'].split('x');row.update(x=int(x),y=int(y))
             for key in ('scale','transform','disabled'):
                 if key in values: row[key]=values[key]
@@ -194,6 +199,12 @@ elif args[0] in ('eval','reload'):
             if 'scale' in values and os.environ.get('TEST_FLOAT_SCALE'):
                 row['scale']=float('%.8g' % struct.unpack('f', struct.pack('f', values['scale']))[0])
             if 'mirror' in values: row['mirrorOf']=values['mirror']
+    if args[0]=='eval' and os.environ.get('TEST_AUTO_ARRANGE'):
+        right=0
+        for row in rows:
+            if row['disabled'] or row['mirrorOf']: continue
+            if row['name'] not in positioned: row['x']=right
+            right=max(right,row['x']+round(row['width']/row['scale']))
     # Then Omarchy 4.6's monitor-settings.lua: each display's saved choices
     # (by description, as no workspaces file names another identity) win
     # over monitors.lua, and GDK_SCALE follows the lowest scale while one is
@@ -1520,6 +1531,50 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertNotIn("errorReason", patched["state"])
         self.assertNotIn("errorProblems", patched["state"])
         self.assertEqual(self.c.calls.read_text().count("hyprctl\treload"), 0)
+
+    def test_activating_an_output_sets_its_draft_mode(self):
+        for dormant, changes in (({"disabled": True}, {"disabled": False}), ({"mirrorOf": "DP-1"}, {"mirrorOf": ""})):
+            with self.subTest(dormant):
+                self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920, **dormant)])
+                ident = self.call("status")["state"]["draft"][1]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": changes})["ok"])
+                self.assertTrue(self.call("apply", extra={"TEST_DORMANT_MODE": "1"})["ok"])
+                state = self.wait_phase("testing")["state"]
+                row = json.loads(self.displays.read_text())[1]
+                self.assertEqual(
+                    (row["disabled"], row["mirrorOf"], row["refreshRate"], row["x"]), (False, "", 60, 1920)
+                )
+                self.call("revert", {"token": state["token"]})
+                self.assertFalse(self.wait_phase("idle")["state"]["error"])
+
+    def test_scale_trial_preserves_the_draft_layout_on_auto_positioned_outputs(self):
+        self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920)])
+        ident = self.call("status")["state"]["draft"][0]["id"]
+        self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+        self.assertTrue(self.call("apply", extra={"TEST_AUTO_ARRANGE": "1"})["ok"])
+        state = self.wait_phase("testing")
+        self.assertEqual([(r["scale"], r["x"]) for r in json.loads(self.displays.read_text())], [(1.25, 0), (1, 1920)])
+        self.call("revert", {"token": state["state"]["token"]})
+        self.assertFalse(self.wait_phase("idle")["state"]["error"])
+
+    def test_reenable_uses_the_snapshot_after_disabled_readback_loses_geometry(self):
+        self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920, refreshRate=120.0, scale=1.25)])
+        ident = self.call("status")["state"]["draft"][1]["id"]
+        self.assertTrue(self.call("patch", {"id": ident, "changes": {"disabled": True}})["ok"])
+        self.assertTrue(self.call("apply")["ok"])
+        state = self.wait_phase("testing")["state"]
+        rows = json.loads(self.displays.read_text())
+        self.assertTrue(rows[1]["disabled"])
+        rows[1].update(width=0, height=0, refreshRate=0, scale=1, x=0, y=0)
+        self.displays.write_text(json.dumps(rows))
+        self.call("revert", {"token": state["token"]})
+        result = self.wait_phase("idle")["state"]
+        row = json.loads(self.displays.read_text())[1]
+        self.assertEqual(
+            (row["disabled"], row["width"], row["height"], row["refreshRate"], row["scale"], row["x"]),
+            (False, 1920, 1080, 120, 1.25, 1920),
+        )
+        self.assertFalse(result["error"])
 
     def test_scale_trial_leaves_display_modes_alone_when_the_worker_dies(self):
         for output in ("DP-1", "DP-2"):

@@ -90,7 +90,7 @@ display has no brightness control).
   killed (or crashes) before it reverts, the panel's next refresh runs
   recovery and reports any settings it could not restore. A display mode
   includes resolution and refresh rate. Scaling or moving an enabled display
-  leaves its mode and the other outputs alone. If the worker dies before it reads
+  keeps the draft positions without reapplying the other displays’ modes. If the worker dies before it reads
   back that mode, recovery keeps an unexpected live mode and reports it.
   Once a readback is saved, recovery can undo the recorded mode while
   preserving a later mode selected by another client.
