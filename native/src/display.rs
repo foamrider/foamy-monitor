@@ -48,6 +48,7 @@ const EDITABLE: [&str; 9] = [
     "disabled",
     "mirrorOf",
 ];
+const MODE: [&str; 3] = ["width", "height", "refreshRate"];
 const ACTIVE: [&str; 4] = ["applying", "testing", "saving", "reverting"];
 /// Per run of a system tool, as before.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -760,13 +761,38 @@ fn wait_verified(expected: &[Monitor], seconds: u64) -> Result<(), String> {
     Err("The display did not accept these settings".into())
 }
 
+/// The initial full monitor rule can change the mode even on a scale-only trial.
+enum MonitorStep {
+    Prepared,
+    Applying,
+    Readback(Vec<Monitor>),
+    Confirmed,
+}
+
+impl MonitorStep {
+    fn read(state: &State) -> Result<Self, String> {
+        match state.get("monitorStep") {
+            Some(Value::String(s)) if s == "prepared" => Ok(Self::Prepared),
+            Some(Value::String(s)) if s == "applying" => Ok(Self::Applying),
+            Some(v @ Value::Array(_)) => monitors(v, "The trial's readback").map(Self::Readback),
+            // Older workers and verified trials use the normal field-wise revert.
+            None => Ok(Self::Confirmed),
+            _ => Err("Invalid display trial progress".into()),
+        }
+    }
+}
+
+fn same_mode(a: &Monitor, b: &Monitor) -> bool {
+    MODE.iter().all(|k| py::same(get(a, k), get(b, k)))
+}
+
 /// Undo only fields the trial changed and that still hold its value.
-fn rollback(
-    snapshot: &[Monitor],
-    proposed: &[Monitor],
-    unconfirmed: Option<&[Monitor]>,
-) -> Result<(), String> {
+fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> Result<(), String> {
+    if matches!(step, MonitorStep::Prepared) {
+        return Ok(());
+    }
     let connected = live_monitors()?;
+    let mut ambiguous = false;
     let mut restore = Vec::new();
     let mut previous = Vec::new();
     let mut has_source = false;
@@ -783,17 +809,42 @@ fn rollback(
             // Immediately after a full rule, the compositor may report a
             // substituted mode. Only reclaim that first readback while the
             // output still holds it; later independent changes stay live.
-            let observed = unconfirmed.and_then(|rows| rows.iter().find(|row| id_key(row) == key));
+            let observed = match step {
+                MonitorStep::Readback(rows) => rows.iter().find(|row| id_key(row) == key),
+                _ => None,
+            };
+            // Hyprland accepts a complete mode. A later resolution can share a
+            // refresh rate with the first readback without being the same mode.
+            let requested_mode = !same_mode(before, tried);
+            let live_is_requested = same_mode(live, tried);
+            let live_is_original = same_mode(live, before);
+            let restore_mode = (requested_mode && live_is_requested)
+                || (edited && observed.is_some_and(|row| same_mode(row, live)));
+            ambiguous |= matches!(step, MonitorStep::Applying)
+                && edited
+                && !live_is_requested
+                && !live_is_original;
             for k in EDITABLE {
+                if MODE.contains(&k) {
+                    if restore_mode {
+                        target.insert(k.into(), get(before, k).clone());
+                    }
+                    if !matches!(step, MonitorStep::Confirmed) && requested_mode && live_is_original
+                    {
+                        compare.insert(k.into(), get(tried, k).clone());
+                    }
+                    continue;
+                }
                 let (old, wanted, now) = (get(before, k), get(tried, k), get(live, k));
                 let changed = !py::same(old, wanted);
                 let coerced = edited
                     && observed
-                        .is_some_and(|row| py::same(get(row, k), now) && !py::same(now, wanted));
+                        .and_then(|row| row.get(k))
+                        .is_some_and(|value| py::same(value, now) && !py::same(now, wanted));
                 if (changed && py::same(now, wanted)) || coerced {
                     target.insert(k.into(), old.clone());
                 }
-                if unconfirmed.is_some() && changed && py::same(old, now) {
+                if !matches!(step, MonitorStep::Confirmed) && changed && py::same(old, now) {
                     // Reassert the old rule when the first eval was
                     // refused; unchanged readback does not confirm the rule.
                     compare.insert(k.into(), wanted.clone());
@@ -837,11 +888,14 @@ fn rollback(
         restore = vec![fallback];
         previous.clear();
     }
-    if restore.is_empty() {
-        return Ok(());
+    if !restore.is_empty() {
+        apply(&restore, &previous)?;
+        wait_verified(&restore, 4)?;
     }
-    apply(&restore, &previous)?;
-    wait_verified(&restore, 4)
+    if ambiguous {
+        return Err("The display mode changed before the trial could verify it".into());
+    }
+    Ok(())
 }
 
 fn reload_config(monitor_changes: bool) -> Result<(), String> {
@@ -1087,9 +1141,7 @@ fn set_or_remove(state: &mut State, key: &str, value: Value) {
     }
 }
 
-/// Records the trial's GTK steps (see gtk_revert and finish_compositor) in
-/// one write, while the state still belongs to this worker's trial. It waits
-/// for state.lock within the store's 5 s deadline.
+/// Record progress under state.lock only while the trial belongs to this worker.
 fn record_trial(store: &Store, token: &str, entries: Vec<(&str, Value)>) -> Result<(), String> {
     let _lock = store.lock("state.lock")?;
     let mut state = store.read()?;
@@ -1238,17 +1290,36 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut unconfirmed = None;
+    let mut monitor_step = MonitorStep::Prepared;
     let trial = (|| -> Result<Option<(FileLock, State)>, String> {
         if monitor_changes {
-            unconfirmed = Some(Vec::new());
+            record_trial(store, token, vec![("monitorStep", "applying".into())])?;
+            monitor_step = MonitorStep::Applying;
             apply(proposed, &[])?;
-            let first = live_monitors()?;
+            let mut first = live_monitors()?;
             if !verify(proposed, &first)? {
-                unconfirmed = Some(first);
+                // Rollback compares only editable values on the same output.
+                // Keep mode lists and unrelated monitor metadata out of the journal.
+                first.retain_mut(|row| {
+                    let Some(tried) = proposed.iter().find(|m| get(m, "id") == get(row, "id"))
+                    else {
+                        return false;
+                    };
+                    let mode_changed = !same_mode(row, tried);
+                    row.retain(|k, v| {
+                        k == "id"
+                            || (mode_changed && MODE.contains(&k.as_str()))
+                            || (EDITABLE.contains(&k.as_str()) && !py::same(v, get(tried, k)))
+                    });
+                    row.len() > 1
+                });
+                let record = to_value(&first);
+                monitor_step = MonitorStep::Readback(first);
+                record_trial(store, token, vec![("monitorStep", record)])?;
                 wait_verified(proposed, 4)?;
             }
-            unconfirmed = None;
+            monitor_step = MonitorStep::Confirmed;
+            record_trial(store, token, vec![("monitorStep", Value::Null)])?;
         }
         if gtk_changed {
             // Runtime-only until Keep. Read again just before the claim: a
@@ -1396,7 +1467,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         Ok(None) => String::new(),
         Err(error) => error,
     };
-    plan.unconfirmed = unconfirmed;
+    plan.monitor_step = Ok(monitor_step);
     if let Some(before) = session_before {
         plan.environment_before = before;
     }
@@ -1447,7 +1518,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
 /// What a trial changed and how to undo it, from its state.
 struct Trial {
     proposed: Result<Vec<Monitor>, String>,
-    unconfirmed: Option<Vec<Monitor>>,
+    monitor_step: Result<MonitorStep, String>,
     config_before: String,
     config_after: String,
     /// Omarchy settings with the edited displays removed, when Keep changes them.
@@ -1472,7 +1543,7 @@ impl Trial {
             .unwrap_or_default();
         let mut trial = Trial {
             proposed: monitors(get(state, "draft"), "The trial's draft"),
-            unconfirmed: None,
+            monitor_step: MonitorStep::read(state),
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
             host_settings: get(state, "hostSettingsAfter").as_str().map(str::to_owned),
@@ -1546,7 +1617,13 @@ fn revert(
             .proposed
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|proposed| rollback(snapshot, proposed, trial.unconfirmed.as_deref()))
+            .and_then(|proposed| {
+                rollback(
+                    snapshot,
+                    proposed,
+                    trial.monitor_step.as_ref().map_err(Clone::clone)?,
+                )
+            })
     {
         problems.push(format!("Could not restore displays: {error}"));
     }
@@ -1724,6 +1801,7 @@ fn end_trial(
         state.insert("errorUnseen".into(), true.into());
     }
     state.insert("deadline".into(), 0.into());
+    state.remove("monitorStep");
     state.remove("gtkEnvironmentStep");
     if trial.gtk_changed() {
         // The compositor step outlives the trial until it succeeds. A
@@ -2081,6 +2159,7 @@ fn shown_state(state: &State) -> State {
         "hostSettingsBefore",
         "hostSettingsAfter",
         "snapshot",
+        "monitorStep",
         "gtkEnvironmentBefore",
         "gtkEnvironmentStep",
         "gtkCompositor",
@@ -2287,6 +2366,9 @@ fn act(
             state.insert("configBefore".into(), before.into());
             state.insert("configAfter".into(), after.into());
             state.insert("monitorChanges".into(), (!edited.is_empty()).into());
+            if !edited.is_empty() {
+                state.insert("monitorStep".into(), "prepared".into());
+            }
             store.write(&mut state)?;
             match spawn_worker(&token) {
                 Ok(pid) => {

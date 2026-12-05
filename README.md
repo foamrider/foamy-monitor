@@ -87,8 +87,12 @@ display has no brightness control).
   reloads, and when its helper is killed (it runs with a parent-death signal).
 - A display trial runs in its own detached process, so it still reverts on
   its timeout when the shell reloads or quits mid-trial. If that process is
-  killed (or crashes) before it reverts, the panel's next refresh restores
-  the previous settings and says so.
+  killed (or crashes) before it reverts, the panel's next refresh runs
+  recovery and reports any settings it could not restore. A display mode
+  includes resolution and refresh rate. If the worker dies before it reads
+  back that mode, recovery keeps an unexpected live mode and reports it.
+  Once a readback is saved, recovery can undo the recorded mode while
+  preserving a later mode selected by another client.
 
 ### monitors.lua
 

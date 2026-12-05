@@ -124,6 +124,14 @@ with open(os.environ['TEST_CALLS'], 'a') as log:
 def matches(name):
     want, call = os.environ.get(name), ' '.join(['hyprctl'] + sys.argv[1:])
     return bool(want) and (call == want[:-1] if want.endswith('$') else call.startswith(want))
+if os.environ.get('TEST_KILL_IN_PREFLIGHT') and sys.argv[1:]==['monitors','all','-j']:
+    if b'worker' in Path(f'/proc/{os.getppid()}/cmdline').read_bytes().split(b'\0'):
+        os.kill(os.getppid(), 9); sys.exit(1)
+# Kill a worker polling a rejected mode, after it consumed the first readback.
+if os.environ.get('TEST_KILL_ON_VERIFY_RETRY') and sys.argv[1:]==['monitors','all','-j']:
+    calls=Path(os.environ['TEST_CALLS']).read_text().split('hyprctl\teval\t')
+    if len(calls)>1 and calls[-1].count('hyprctl\tmonitors\tall\t-j')==2:
+        os.kill(os.getppid(), 9); sys.exit(1)
 if matches('TEST_KILL_CALLER'):
     os.kill(os.getppid(), 9); sys.exit(1)
 if os.environ.get('TEST_HYPRCTL_EXIT'):
@@ -1502,6 +1510,61 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertNotIn("errorReason", patched["state"])
         self.assertNotIn("errorProblems", patched["state"])
         self.assertEqual(self.c.calls.read_text().count("hyprctl\treload"), 0)
+
+    def test_crash_during_initial_monitor_apply_recovers_only_the_trial(self):
+        before = {"TEST_KILL_CALLER": "hyprctl eval"}
+        after = {"TEST_KILL_AFTER": "hyprctl eval"}
+        readback = {"TEST_KILL_ON_VERIFY_RETRY": "1"}
+        for stage, kill, later, expected, problem in (
+            ("in preflight", {"TEST_KILL_IN_PREFLIGHT": "1"}, {"scale": 1.25}, (1.25, 60), False),
+            ("before eval", before, {"refreshRate": 120}, (1, 120), True),
+            ("after eval", after, {}, (1, 120), True),
+            ("later rate before readback", after, {"refreshRate": 90}, (1, 90), True),
+            ("failed restore", after, {}, (1, 120), True),
+            ("first readback", readback, {"scale": 1.5}, (1.5, 60), False),
+            ("later mode", readback, {"refreshRate": 90}, (1, 90), False),
+            ("new resolution at same rate", readback, {"width": 1280, "height": 720}, (1, 120), False),
+            ("confirmed", {}, {"refreshRate": 120}, (1, 120), False),
+        ):
+            with self.subTest(stage):
+                primary = monitor()
+                primary["availableModes"].extend(["1920x1080@90.00Hz", "1280x720@120.00Hz"])
+                self.c.reset(self.original, [primary, monitor("DP-2", x=1920)])
+                ident = self.call("status")["state"]["draft"][0]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+                substituted = kill in (after, readback)
+                if substituted:
+                    self.c.wrong.touch()
+                result = self.call("apply", extra=kill)
+                self.assertTrue(result["ok"], result)
+                pid = result["state"]["workerPid"]
+                if kill:
+                    self.wait_dead(pid)
+                else:
+                    self.wait_phase("testing")
+                    self.kill_worker(pid)
+                rows = json.loads(self.displays.read_text())
+                if substituted:
+                    self.assertEqual((rows[0]["scale"], rows[0]["refreshRate"]), (1.25, 120))
+                # Another client edits the position and the untouched output.
+                rows[0].update(later, y=40)
+                rows[1].update(scale=1.5, refreshRate=120)
+                self.displays.write_text(json.dumps(rows))
+                if stage == "failed restore":
+                    self.c.wrong.touch()
+
+                state = self.call("status")["state"]
+                rows = json.loads(self.displays.read_text())
+                self.assertEqual((rows[0]["scale"], rows[0]["refreshRate"]), expected)
+                self.assertEqual(
+                    (rows[0]["width"], rows[0]["height"]), (later.get("width", 1920), later.get("height", 1080))
+                )
+                self.assertEqual((rows[0]["y"], rows[1]["scale"], rows[1]["refreshRate"]), (40, 1.5, 120))
+                if problem:
+                    self.assertTrue(state["errorProblems"], state["error"])
+                    self.assertNotEqual(state["errorReason"], self.RECOVERED)
+                else:
+                    self.assertEqual(state["error"], self.RECOVERED)
 
     def test_worker_killed_before_its_gtk_scale_write_leaves_the_session_value(self):
         # GDK_SCALE is shared by the user session; here it is 3 although
