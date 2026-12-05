@@ -136,7 +136,7 @@ Panel {
         monitor: MonitorService.castMonitor,
         scanState: MonitorService.wirelessScanState,
         peers: MonitorService.wirelessPeers,
-        error: MonitorService.wirelessError,
+        error: MonitorService.castRunning && MonitorService.castPhase === "error" ? MonitorService.castDetail : MonitorService.wirelessError,
         missingPackages: MonitorService.missingPackages
       }
     }
