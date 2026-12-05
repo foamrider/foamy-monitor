@@ -1033,7 +1033,7 @@ PanelKeyCatcher {
               iconName: MonitorService.castRunning ? "x" : "refresh-cw"
               label: view.tr(MonitorService.castRunning ? "Stop" : "Scan")
               spinning: view.scanSpinning
-              actionEnabled: MonitorService.castRunning ? !MonitorService.castExpectedStop : !MonitorService.scanning
+              actionEnabled: MonitorService.castRunning ? !MonitorService.castStopRequested : !MonitorService.scanning
               hasCursor: view.hasCursor("scan")
               cursorByKeys: cursor.byKeys
               onHoveredChanged: if (hovered)
