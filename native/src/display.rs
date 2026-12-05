@@ -820,13 +820,16 @@ fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> R
             let live_is_original = same_mode(live, before);
             let restore_mode = (requested_mode && live_is_requested)
                 || (edited && observed.is_some_and(|row| same_mode(row, live)));
-            // A disabled or mirrored readback does not describe the independent
-            // output's own mode and layout. Re-enable it from the trial snapshot.
-            let reenable = enabled(before)
-                && !enabled(tried)
-                && get(tried, "disabled") == get(live, "disabled")
-                && (py::truthy(get(tried, "disabled"))
-                    || get(tried, "mirrorOf") == get(live, "mirrorOf"));
+            // A disabled readback loses the previous geometry, including a
+            // mirror's. A trial mirror likewise hides an independent layout.
+            let reenable = if py::truthy(get(tried, "disabled")) {
+                !py::truthy(get(before, "disabled")) && py::truthy(get(live, "disabled"))
+            } else {
+                enabled(before)
+                    && py::truthy(get(tried, "mirrorOf"))
+                    && !py::truthy(get(live, "disabled"))
+                    && get(tried, "mirrorOf") == get(live, "mirrorOf")
+            };
             ambiguous |= matches!(step, MonitorStep::Applying)
                 && edited
                 && !reenable

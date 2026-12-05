@@ -1558,23 +1558,40 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertFalse(self.wait_phase("idle")["state"]["error"])
 
     def test_reenable_uses_the_snapshot_after_disabled_readback_loses_geometry(self):
-        self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920, refreshRate=120.0, scale=1.25)])
-        ident = self.call("status")["state"]["draft"][1]["id"]
-        self.assertTrue(self.call("patch", {"id": ident, "changes": {"disabled": True}})["ok"])
-        self.assertTrue(self.call("apply")["ok"])
-        state = self.wait_phase("testing")["state"]
-        rows = json.loads(self.displays.read_text())
-        self.assertTrue(rows[1]["disabled"])
-        rows[1].update(width=0, height=0, refreshRate=0, scale=1, x=0, y=0)
-        self.displays.write_text(json.dumps(rows))
-        self.call("revert", {"token": state["token"]})
-        result = self.wait_phase("idle")["state"]
-        row = json.loads(self.displays.read_text())[1]
-        self.assertEqual(
-            (row["disabled"], row["width"], row["height"], row["refreshRate"], row["scale"], row["x"]),
-            (False, 1920, 1080, 120, 1.25, 1920),
-        )
-        self.assertFalse(result["error"])
+        for mirror, crash in (("", False), ("DP-1", False), ("", True), ("DP-1", True)):
+            with self.subTest(mirror=mirror, crash=crash):
+                self.c.reset(
+                    self.original, [monitor(), monitor("DP-2", x=1920, refreshRate=120.0, scale=1.25, mirrorOf=mirror)]
+                )
+                ident = self.call("status")["state"]["draft"][1]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"disabled": True, "mirrorOf": ""}})["ok"])
+                result = self.call("apply", extra={"TEST_KILL_AFTER": "hyprctl eval"} if crash else {})
+                self.assertTrue(result["ok"], result)
+                if crash:
+                    self.wait_dead(result["state"]["workerPid"])
+                else:
+                    self.wait_phase("testing")
+                rows = json.loads(self.displays.read_text())
+                self.assertTrue(rows[1]["disabled"])
+                rows[1].update(width=0, height=0, refreshRate=0, scale=1, x=0, y=0)
+                self.displays.write_text(json.dumps(rows))
+                if not crash:
+                    self.call("revert", {"token": result["state"]["token"]})
+                state = self.wait_phase("idle")["state"]
+                row = json.loads(self.displays.read_text())[1]
+                self.assertEqual(
+                    (
+                        row["disabled"],
+                        row["mirrorOf"],
+                        row["width"],
+                        row["height"],
+                        row["refreshRate"],
+                        row["scale"],
+                        row["x"],
+                    ),
+                    (False, mirror, 1920, 1080, 120, 1.25, 1920),
+                )
+                self.assertEqual(state["error"], self.RECOVERED if crash else "")
 
     def test_scale_trial_leaves_display_modes_alone_when_the_worker_dies(self):
         for output in ("DP-1", "DP-2"):
