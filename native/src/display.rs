@@ -761,7 +761,7 @@ fn wait_verified(expected: &[Monitor], seconds: u64) -> Result<(), String> {
     Err("The display did not accept these settings".into())
 }
 
-/// The initial full monitor rule can change the mode even on a scale-only trial.
+/// The worker's durable progress through its first compositor readback.
 enum MonitorStep {
     Prepared,
     Applying,
@@ -806,7 +806,7 @@ fn rollback(snapshot: &[Monitor], proposed: &[Monitor], step: &MonitorStep) -> R
             let edited = EDITABLE
                 .iter()
                 .any(|k| !py::same(get(before, k), get(tried, k)));
-            // Immediately after a full rule, the compositor may report a
+            // Immediately after a rule, the compositor may report a
             // substituted mode. Only reclaim that first readback while the
             // output still holds it; later independent changes stay live.
             let observed = match step {
@@ -1295,7 +1295,8 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
         if monitor_changes {
             record_trial(store, token, vec![("monitorStep", "applying".into())])?;
             monitor_step = MonitorStep::Applying;
-            apply(proposed, &[])?;
+            // A scale or position change must not recommit an unrelated mode.
+            apply(proposed, &snapshot)?;
             let mut first = live_monitors()?;
             if !verify(proposed, &first)? {
                 // Rollback compares only editable values on the same output.

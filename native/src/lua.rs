@@ -591,7 +591,10 @@ pub fn monitor_rule(
     before: Option<&Map<String, Value>>,
 ) -> Result<Option<String>, String> {
     let mut fields = rule_fields(monitor, false, &[], false)?;
-    if let Some(before) = before {
+    // Enabling an output also installs the mode and layout it will start with.
+    if let Some(before) = before
+        && (!py::truthy(field(before, "disabled")) || py::truthy(field(monitor, "disabled")))
+    {
         let previous = rule_fields(before, false, &[], false)?;
         fields.retain(|entry| entry.0 == "output" || !previous.contains(entry));
         if fields.len() == 1 {

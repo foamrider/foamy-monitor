@@ -184,6 +184,8 @@ elif args[0] in ('eval','reload'):
             if 'mode' in values:
                 mode=re.fullmatch(r'(\d+)x(\d+)@([\d.]+)',values['mode'])
                 row.update(width=int(mode[1]),height=int(mode[2]),refreshRate=float(mode[3]))
+                if args[0]=='eval' and target==os.environ.get('TEST_SUBSTITUTE_MODE_ON'):
+                    row['refreshRate']=120.0
             if 'position' in values:
                 x,y=values['position'].split('x');row.update(x=int(x),y=int(y))
             for key in ('scale','transform','disabled'):
@@ -1237,8 +1239,16 @@ hl.monitor({ output = "", mode = "preferred", scale = 1.25 })
         )
 
     def test_trial_applies_sources_before_mirrors_and_disables_last(self):
-        displays = [monitor("eDP-1"), monitor("DP-1", x=1920), monitor("HDMI-A-1", x=3840)]
-        reply, _ = self.c.plan("", displays, [("eDP-1", {"disabled": True}), ("HDMI-A-1", {"mirrorOf": "DP-1"})])
+        displays = [monitor("eDP-1"), monitor("DP-1", disabled=True, x=1920), monitor("HDMI-A-1", x=3840)]
+        reply, _ = self.c.plan(
+            "",
+            displays,
+            [
+                ("DP-1", {"disabled": False}),
+                ("eDP-1", {"disabled": True}),
+                ("HDMI-A-1", {"mirrorOf": "DP-1"}),
+            ],
+        )
         self.assertTrue(reply["ok"], reply)
         first = next(line for line in self.c.calls.read_text().splitlines() if line.startswith("hyprctl\teval\t"))
         outputs = re.findall(r'output = "([^"]+)"', first)
@@ -1510,6 +1520,22 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertNotIn("errorReason", patched["state"])
         self.assertNotIn("errorProblems", patched["state"])
         self.assertEqual(self.c.calls.read_text().count("hyprctl\treload"), 0)
+
+    def test_scale_trial_leaves_display_modes_alone_when_the_worker_dies(self):
+        for output in ("DP-1", "DP-2"):
+            with self.subTest(output):
+                self.c.reset(self.original, [monitor(), monitor("DP-2", x=1920)])
+                ident = self.call("status")["state"]["draft"][0]["id"]
+                self.assertTrue(self.call("patch", {"id": ident, "changes": {"scale": 1.25}})["ok"])
+                result = self.call(
+                    "apply", extra={"TEST_SUBSTITUTE_MODE_ON": output, "TEST_KILL_AFTER": "hyprctl eval"}
+                )
+                self.assertTrue(result["ok"], result)
+                self.wait_dead(result["state"]["workerPid"])
+                state = self.call("status")["state"]
+                rows = json.loads(self.displays.read_text())
+                self.assertEqual([(row["scale"], row["refreshRate"]) for row in rows], [(1, 60), (1, 60)])
+                self.assertEqual(state["error"], self.RECOVERED)
 
     def test_crash_during_initial_monitor_apply_recovers_only_the_trial(self):
         before = {"TEST_KILL_CALLER": "hyprctl eval"}

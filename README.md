@@ -89,7 +89,8 @@ display has no brightness control).
   its timeout when the shell reloads or quits mid-trial. If that process is
   killed (or crashes) before it reverts, the panel's next refresh runs
   recovery and reports any settings it could not restore. A display mode
-  includes resolution and refresh rate. If the worker dies before it reads
+  includes resolution and refresh rate. Scaling or moving an enabled display
+  leaves its mode and the other outputs alone. If the worker dies before it reads
   back that mode, recovery keeps an unexpected live mode and reports it.
   Once a readback is saved, recovery can undo the recorded mode while
   preserving a later mode selected by another client.
