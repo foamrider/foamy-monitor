@@ -14,6 +14,8 @@ use crate::py;
 
 const CONTROL: [&str; 5] = ["if", "for", "while", "repeat", "function"];
 const SCALE_LOCAL: &str = "omarchy_monitor_scale";
+/// A byte span in the source.
+pub type Span = (usize, usize);
 const GTK_LOCAL_ERROR: &str = "GTK scale must use a standalone local whole number without reassignments or other uses in monitors.lua";
 
 /// A token: its text and byte span in the source.
@@ -241,9 +243,9 @@ fn env_key(token: &str) -> Option<&str> {
     token.strip_prefix(quote)?.strip_suffix(quote)
 }
 
-/// The GTK scale monitors.lua sets (1 without a setting) and the span of
-/// its literal, for an update in place.
-pub fn gtk_scale_setting(source: &str) -> Result<(u64, Option<(usize, usize)>), String> {
+/// The GTK scale a monitors.lua sets (None without a setting) and the span
+/// of its literal, for an update in place.
+pub fn gtk_scale_setting(source: &str) -> Result<Option<(u64, Span)>, String> {
     let tokens = code_tokens(source);
     let texts: Vec<&str> = tokens.iter().map(|t| t.text).collect();
     let mut found = Vec::new();
@@ -289,25 +291,28 @@ pub fn gtk_scale_setting(source: &str) -> Result<(u64, Option<(usize, usize)>), 
     if found.len() > 1 {
         return Err("Remove duplicate GDK_SCALE settings from monitors.lua".into());
     }
-    Ok(found
-        .first()
-        .map_or((1, None), |&(value, span)| (value, Some(span))))
+    Ok(found.first().copied())
 }
 
 /// monitors.lua with the GTK scale set to `scale` (1..=4, an int): the
 /// literal is replaced in place, or an `hl.env` call is appended.
 pub fn update_gtk_scale(source: &str, scale: &Value) -> Result<String, String> {
-    let valid = match scale {
-        Value::Number(n) if !n.is_f64() => n.as_i64().is_some_and(|v| (1..=4).contains(&v)),
-        _ => false,
+    let value = match scale {
+        Value::Number(n) if !n.is_f64() => n.as_u64().filter(|v| (1..=4).contains(v)),
+        _ => None,
     };
-    if !valid {
-        return Err("GTK scale must be 1, 2, 3, or 4".into());
-    }
-    let text = py::to_str(scale);
-    let (_, span) = gtk_scale_setting(source)?;
-    Ok(match span {
-        Some((a, b)) => {
+    set_gtk_scale(
+        source,
+        value.ok_or_else(|| "GTK scale must be 1, 2, 3, or 4".to_owned())?,
+    )
+}
+
+/// monitors.lua with the GTK scale set to `value`: the literal is replaced
+/// in place, or an `hl.env` call is appended.
+pub fn set_gtk_scale(source: &str, value: u64) -> Result<String, String> {
+    let text = value.to_string();
+    Ok(match gtk_scale_setting(source)? {
+        Some((_, (a, b))) => {
             // Keep Omarchy's numeric local and its tostring call as they are.
             let value = if matches!(source.as_bytes()[a], b'"' | b'\'') {
                 lua_string(&text)

@@ -19,6 +19,7 @@ import os
 import platform
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -110,7 +111,7 @@ def monitor(name="DP-1", disabled=False, **changes):
 
 
 FAKE_HYPRCTL = r"""
-import json, os, re, struct, sys
+import json, math, os, re, struct, sys
 from pathlib import Path
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write('\t'.join(['hyprctl'] + sys.argv[1:]) + '\n')
@@ -145,9 +146,14 @@ elif args[0] in ('eval','reload'):
     else: source=(Path(os.environ['XDG_CONFIG_HOME'])/'hypr/monitors.lua').read_text()
     env_path=Path(os.environ['TEST_GTK_ENV'])
     environment=json.loads(env_path.read_text())
-    gtk=re.search(r'hl\.env\("GDK_SCALE",\s*"((?:\\.|[^"\\])*)"\)',source)
+    gdk_pattern=r'hl\.env\("GDK_SCALE",\s*"((?:\\.|[^"\\])*)"\)'
+    gtk=re.search(gdk_pattern,source)
     if not gtk and 'hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))' in source:
         gtk=re.search(r'local omarchy_gdk_scale = (\d+)',source)
+    # A reload loads Omarchy's defaults before monitors.lua (Omarchy 4.6).
+    defaults=Path(os.environ['OMARCHY_PATH'])/'default/hypr/monitors.lua'
+    if not gtk and args[0]=='reload' and defaults.exists():
+        gtk=re.search(gdk_pattern,defaults.read_text())
     if gtk:
         environment['compositor']=re.sub(r'\\(.)',r'\1',gtk[1])
         env_path.write_text(json.dumps(environment))
@@ -170,6 +176,38 @@ elif args[0] in ('eval','reload'):
             if 'scale' in values and os.environ.get('TEST_FLOAT_SCALE'):
                 row['scale']=float('%.8g' % struct.unpack('f', struct.pack('f', values['scale']))[0])
             if 'mirror' in values: row['mirrorOf']=values['mirror']
+    # Then Omarchy 4.6's monitor-settings.lua: each display's saved choices
+    # (by description, as no workspaces file names another identity) win
+    # over monitors.lua, and GDK_SCALE follows the lowest scale while one is
+    # saved, unless monitors.lua turns them off.
+    settings=Path(os.environ['XDG_STATE_HOME'])/'omarchy/monitors/settings'
+    panel_off=re.search(r'^omarchy_monitor_panel_settings\s*=\s*false',source,re.M)
+    if args[0]=='reload' and settings.exists() and not panel_off:
+        saved={}
+        for line in settings.read_text().split('\n'):
+            fields=line.split('\t')
+            if len(fields) in (4,5) and fields[-1]: saved[fields[-1]]=fields
+        chosen,lowest=False,None
+        for row in rows:
+            fields=saved.get(row['description'])
+            if fields and args==['reload']:
+                if fields[0]:
+                    mode=re.fullmatch(r'(\d+)x(\d+)@?([\d.]*)',fields[0])
+                    row.update(width=int(mode[1]),height=int(mode[2]))
+                    if mode[3]: row['refreshRate']=float(mode[3])
+                if fields[1]:
+                    x,y=fields[1].split('x');row.update(x=int(x),y=int(y))
+                if fields[2]: row['scale']=float(fields[2])
+                if len(fields)==5 and fields[3]: row['transform']=int(fields[3])
+            if row['disabled'] or row.get('mirrorOf'): continue
+            own=float(fields[2]) if fields and fields[2] else None
+            chosen=chosen or own is not None
+            value=own if own is not None else row['scale']
+            lowest=value if lowest is None else min(lowest,value)
+        if chosen:
+            environment=json.loads(env_path.read_text())
+            environment['compositor']=str(max(1,math.floor(lowest+0.5)))
+            env_path.write_text(json.dumps(environment))
     # One eval that the compositor accepts and then shows at another advertised
     # refresh rate; the marker goes with it, so the next eval (the rollback) works.
     wrong=Path(os.environ['TEST_CALLS'] + '.wrong')
@@ -264,6 +302,11 @@ class Compositor:
             executable.chmod(0o700)
         self.config = self.directory / "config/hypr/monitors.lua"
         self.config.parent.mkdir(parents=True)
+        # Omarchy 4.6's defaults and saved monitor choices; none unless a test writes them.
+        self.omarchy = self.directory / "omarchy"
+        self.state_home = self.directory / "state"
+        self.defaults = self.omarchy / "default/hypr/monitors.lua"
+        self.host_settings = self.state_home / "omarchy/monitors/settings"
         self.displays = self.directory / "displays.json"
         self.gtk_environment = self.directory / "gtk-environment.json"
         self.calls = self.directory / "calls.log"
@@ -286,6 +329,8 @@ class Compositor:
         self.displays.write_text(json.dumps(displays if displays is not None else [monitor()]))
         self.gtk_environment.write_text(json.dumps(dict(compositor=gtk, systemd=gtk, dbus=gtk)))
         self.calls.write_text("")
+        for directory in (self.omarchy, self.state_home):
+            shutil.rmtree(directory, ignore_errors=True)
         for marker in (self.errors, self.wrong, self.session_set):
             if marker.exists():
                 marker.unlink()
@@ -294,6 +339,9 @@ class Compositor:
             "HOME": str(self.directory / "home"),
             "XDG_RUNTIME_DIR": str(runtime),
             "XDG_CONFIG_HOME": str(self.directory / "config"),
+            # Never the host's /usr/share/omarchy or ~/.local/state.
+            "OMARCHY_PATH": str(self.omarchy),
+            "XDG_STATE_HOME": str(self.state_home),
             "HYPRLAND_INSTANCE_SIGNATURE": "isolated-test",
             "TEST_DISPLAYS": str(self.displays),
             "TEST_GTK_ENV": str(self.gtk_environment),
@@ -2516,6 +2564,176 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(result["state"]["error"], translated("monitors.lua changed during the test; try again"))
         self.assertEqual(self.config.read_text(), changed)
         self.assertEqual(json.loads(self.displays.read_text())[0]["scale"], 1)
+
+
+# Omarchy 4.6: default/hypr/monitors.lua loads before monitors.lua, whose
+# template sets no GTK scale; default/hypr/monitor-settings.lua applies the
+# saved choices after it (the fake hyprctl's reload does the same).
+OMARCHY46_DEFAULTS = """-- Omarchy's monitor defaults.
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
+hl.env("GDK_SCALE", "2")
+"""
+OMARCHY46_CONFIG = """-- Scale, resolution and arrangement are set from the monitor panel.
+-- hl.env("GDK_SCALE", "1")
+"""
+GTK_MANAGED = "GTK scale follows the display scales that Omarchy saved"
+HOST_CHANGED = "Omarchy's saved display settings changed during the test; try again"
+
+
+class Omarchy46Tests(unittest.TestCase):
+    """Keep against Omarchy 4.6's defaults and saved monitor choices."""
+
+    def setUp(self):
+        self.c = Compositor()
+
+    def tearDown(self):
+        self.c.cleanup()
+
+    def session(self, config=OMARCHY46_CONFIG, settings=None, displays=None, gtk="2"):
+        self.c.reset(config, displays, gtk=gtk)
+        self.c.defaults.parent.mkdir(parents=True)
+        self.c.defaults.write_text(OMARCHY46_DEFAULTS)
+        if settings is not None:
+            self.c.host_settings.parent.mkdir(parents=True)
+            self.c.host_settings.write_text(settings)
+
+    def displays(self):
+        return {row["name"]: row for row in json.loads(self.c.displays.read_text())}
+
+    def trial(self, patches=(), gtk=None, **apply):
+        state = self.c.call("status")["state"]
+        for name, changes in patches:
+            ident = next(m["id"] for m in state["draft"] if m["name"] == name)
+            self.assertTrue(self.c.call("patch", {"id": ident, "changes": changes})["ok"])
+        if gtk is not None:
+            self.assertTrue(self.c.call("gtk-scale", {"value": gtk})["ok"])
+        reply = self.c.call("apply", **apply)
+        self.assertTrue(reply["ok"], reply)
+        return self.c.wait_phase("testing")
+
+    def keep(self, testing):
+        self.assertTrue(self.c.call("keep", {"token": testing["state"]["token"]})["ok"])
+        return self.c.wait_phase("idle")
+
+    def reload(self):
+        """A later reload or login, as Hyprland runs it."""
+        subprocess.run([str(self.c.bin / "hyprctl"), "reload"], env=self.c.env, check=True, capture_output=True)
+
+    def test_omarchys_default_gtk_scale_is_the_base_and_1_can_be_kept(self):
+        self.session()
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 2, "value": 2, "error": ""})
+        result = self.keep(self.trial(gtk=1))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(result["gtkScale"], {"base": 1, "value": 1, "error": ""})
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG.rstrip() + '\nhl.env("GDK_SCALE", "1")\n')
+        self.reload()
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text()), dict(compositor="1", systemd="1", dbus="1"))
+        # Omarchy 4.5 has no defaults file: no setting is GTK's own 1.
+        self.c.reset(OMARCHY46_CONFIG)
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 1, "value": 1, "error": ""})
+
+    def test_keep_removes_omarchys_saved_choices_only_for_the_saved_display(self):
+        settings = "1920x1080@60\t0x0\t1.5\t0\tTest DP-1\n\t\t1\tTest DP-2\n\t\t2\tGone\n"
+        displays = [monitor("DP-1", scale=1.5), monitor("DP-2", x=1280)]
+        self.session(settings=settings, displays=displays)
+        result = self.keep(self.trial([("DP-1", {"scale": 2})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t1\tTest DP-2\n\t\t2\tGone\n")
+        backup = Path(result["statePath"]).parent / "omarchy-monitor-settings.backup"
+        self.assertEqual(backup.read_text(), settings)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertIn('output = "desc:Test DP-1"', self.c.config.read_text())
+        for hidden in ("hostSettingsBefore", "hostSettingsAfter"):
+            self.assertNotIn(hidden, result["state"])
+        # The saved scale stays the display's after the next reload too.
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
+
+    def test_a_failed_keep_puts_omarchys_saved_choices_back(self):
+        settings = "\t\t1.5\tTest DP-1\n"
+        self.session(settings=settings, displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        self.c.errors.write_text("monitors.lua:3: bad rule")
+        result = self.keep(testing)
+        self.assertEqual(result["state"]["error"], "monitors.lua:3: bad rule")
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_saved_choices_changed_during_the_test_are_left_alone(self):
+        self.session(settings="\t\t1.5\tTest DP-1\n", displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        changed = "\t\t1.25\tTest DP-1\n"
+        self.c.host_settings.write_text(changed)
+        result = self.keep(testing)
+        self.assertEqual(result["state"]["error"], translated(HOST_CHANGED))
+        self.assertEqual(self.c.host_settings.read_text(), changed)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_a_worker_killed_after_saving_gets_omarchys_saved_choices_back(self):
+        settings = "\t\t1.5\tTest DP-1\n\t\t2\tGone\n"
+        self.session(settings=settings, displays=[monitor("DP-1", scale=1.5)])
+        testing = self.trial([("DP-1", {"scale": 2})])
+        pid = testing["state"]["workerPid"]
+        os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # As if it died right after writing both files.
+        path = Path(testing["statePath"])
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["hostSettingsAfter"], "\t\t2\tGone\n")
+        self.c.config.write_text(saved["configAfter"])
+        self.c.host_settings.write_text(saved["hostSettingsAfter"])
+        saved["phase"] = "saving"
+        path.write_text(json.dumps(saved))
+        reply = self.c.call("status")
+        self.assertEqual(reply["state"]["phase"], "idle")
+        self.assertEqual(
+            reply["state"]["error"],
+            translated("The display test stopped unexpectedly. The previous settings were restored."),
+        )
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.assertEqual(self.c.config.read_text(), OMARCHY46_CONFIG)
+        self.assertEqual(self.displays()["DP-1"]["scale"], 1.5)
+
+    def test_gtk_scale_that_saved_scales_set_is_shown_refused_and_kept(self):
+        self.session(settings="\t\t1\tTest DP-1\n", gtk="1")
+        gtk = self.c.call("status")["gtkScale"]
+        self.assertEqual(gtk, {"base": 1, "value": 1, "error": translated(GTK_MANAGED)})
+        refused = self.c.call("gtk-scale", {"value": 2})
+        self.assertEqual(refused["error"], GTK_MANAGED)
+        # Saving the display removes the last saved scale: GDK_SCALE keeps
+        # the 1 it gave instead of falling back to Omarchy's default 2.
+        result = self.keep(self.trial([("DP-1", {"scale": 1.25})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "")
+        self.assertIn('hl.env("GDK_SCALE", "1")', self.c.config.read_text())
+        self.assertEqual(result["gtkScale"], {"base": 1, "value": 1, "error": ""})
+        self.reload()
+        self.assertEqual(json.loads(self.c.gtk_environment.read_text())["compositor"], "1")
+
+    def test_a_display_whose_scale_another_saved_choice_still_sets_gets_no_gtk_line(self):
+        settings = "\t\t1\tTest DP-1\n\t\t1\tTest DP-2\n"
+        self.session(settings=settings, displays=[monitor("DP-1"), monitor("DP-2", x=1920)], gtk="1")
+        result = self.keep(self.trial([("DP-1", {"y": 100})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), "\t\t1\tTest DP-2\n")
+        self.assertNotIn("GDK_SCALE", self.c.config.read_text().replace('-- hl.env("GDK_SCALE", "1")', ""))
+        self.assertEqual(result["gtkScale"]["error"], translated(GTK_MANAGED))
+
+    def test_monitors_lua_that_turns_omarchys_choices_off_leaves_them_alone(self):
+        config = OMARCHY46_CONFIG + "omarchy_monitor_panel_settings = false\n"
+        settings = "\t\t1.5\tTest DP-1\n"
+        self.session(config=config, settings=settings)
+        self.assertEqual(self.c.call("status")["gtkScale"], {"base": 2, "value": 2, "error": ""})
+        result = self.keep(self.trial([("DP-1", {"scale": 2})]))
+        self.assertEqual(result["state"]["error"], "")
+        self.assertEqual(self.c.host_settings.read_text(), settings)
+        self.reload()
+        self.assertEqual(self.displays()["DP-1"]["scale"], 2)
 
 
 if __name__ == "__main__":

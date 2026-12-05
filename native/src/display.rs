@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::lua;
+use crate::omarchy::{self, Host};
 use crate::py;
 
 type Monitor = Map<String, Value>;
@@ -56,9 +57,13 @@ const TOOL_OUTPUT: usize = 8 << 20;
 const FILE_LIMIT: u64 = 16 << 20;
 const REQUEST_LIMIT: usize = 1 << 20;
 const TRIAL: Duration = Duration::from_secs(15);
+/// Omarchy's saved monitor choices before a Keep removed some (see omarchy).
+const HOST_BACKUP: &str = "omarchy-monitor-settings.backup";
+const GTK_MANAGED: &str = "GTK scale follows the display scales that Omarchy saved";
+const HOST_CHANGED: &str = "Omarchy's saved display settings changed during the test; try again";
 const POLL: Duration = Duration::from_millis(150);
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -91,6 +96,82 @@ fn read_text(path: &Path) -> Result<String, String> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| format!("{}: {}", path.display(), py::decode_error(&bytes, &e)))?;
     Ok(py::universal_newlines(text))
+}
+
+/// A text file read as it is (UTF-8, at most 16 MiB, no symlink), None when
+/// it does not exist.
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match read_file_limited(path, FILE_LIMIT) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .map(|text| Some(text.to_owned()))
+            .map_err(|e| format!("{}: {}", path.display(), py::decode_error(&bytes, &e))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What Omarchy's own monitor files add to `config` (monitors.lua's text)
+/// for the outputs `live` (see omarchy).
+fn host_of(config: &str, live: &[Monitor]) -> Result<Host, String> {
+    let settings = if omarchy::panel_settings_off(config) {
+        None
+    } else {
+        read_optional(&omarchy::settings_path())?
+    };
+    let identities = if settings.is_some() {
+        omarchy::identities(live, read_optional(&omarchy::workspaces_path())?.as_deref())
+    } else {
+        Default::default()
+    };
+    let default_gtk = match read_optional(&omarchy::defaults_path())? {
+        Some(text) => lua::gtk_scale_setting(&text)?.map(|(value, _)| value),
+        None => None,
+    };
+    Ok(Host {
+        settings,
+        identities,
+        default_gtk,
+    })
+}
+
+/// The GTK scale the configuration gives the session for `monitors`:
+/// Omarchy's value while its saved monitor scales set it (true), else
+/// monitors.lua's setting, else Omarchy's default, else 1 (GTK's own).
+fn gtk_scale_now(config: &str, host: &Host, monitors: &[Monitor]) -> Result<(u64, bool), String> {
+    let setting = lua::gtk_scale_setting(config)?;
+    if let Some(value) = host.managed_gtk_scale(monitors) {
+        return Ok((value, true));
+    }
+    Ok((
+        setting.map_or(host.default_gtk.unwrap_or(1), |(value, _)| value),
+        false,
+    ))
+}
+
+/// `after` (monitors.lua as Keep writes it) with the GTK scale that
+/// Omarchy's saved monitor scales give now, when Keep leaves only `settings`
+/// of them and that would make GDK_SCALE fall back to another value
+/// (monitors.lua's or Omarchy's default).
+fn keep_managed_gtk(
+    host: &Host,
+    settings: &str,
+    live: &[Monitor],
+    draft: &[Monitor],
+    after: String,
+) -> Result<String, String> {
+    let Some(managed) = host.managed_gtk_scale(live) else {
+        return Ok(after);
+    };
+    let connected: Vec<Monitor> = draft
+        .iter()
+        .filter(|m| py::truthy(get(m, "connected")))
+        .cloned()
+        .collect();
+    let left = host.with_settings(Some(settings.to_owned()));
+    match gtk_scale_now(&after, &left, &connected)? {
+        (value, false) if value != managed => lua::set_gtk_scale(&after, managed),
+        _ => Ok(after),
+    }
 }
 
 fn command_repr(args: &[&str]) -> String {
@@ -796,8 +877,8 @@ fn follow_session(session: &Value, before: &Value, configured: &Value) -> Result
 /// interpreted is an error: nothing is written then.
 fn configured_now(recorded: Option<&Value>) -> Result<Value, String> {
     match lua::gtk_scale_setting(&read_text(&config_path())?)? {
-        (value, Some(_)) => Ok(value.into()),
-        (_, None) => recorded
+        Some((value, _)) => Ok(value.into()),
+        None => recorded
             .cloned()
             .ok_or_else(|| "The saved GDK_SCALE setting is missing from monitors.lua".into()),
     }
@@ -936,6 +1017,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let Trial {
         config_before,
         config_after,
+        host_settings,
         gtk_value,
         session_at_apply,
         monitor_changes,
@@ -951,6 +1033,7 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     // The session value the trial replaced, read just before its write.
     let mut session_before = None;
     let mut wrote_config = false;
+    let mut wrote_host = false;
     trap_cancel();
 
     let trial = (|| -> Result<bool, String> {
@@ -1012,6 +1095,12 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             if read_text(&config)? != *config_before {
                 return Err("monitors.lua changed during the test; try again".into());
             }
+            let host_path = omarchy::settings_path();
+            if let Some((before, _)) = host_settings
+                && read_optional(&host_path)?.as_ref() != Some(before)
+            {
+                return Err(HOST_CHANGED.into());
+            }
             {
                 let _lock = store.lock("state.lock")?;
                 let mut state = store.read()?;
@@ -1022,6 +1111,15 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
             write_atomic(&config, config_after.as_bytes(), mode_of(&config)?)
                 .map_err(|e| e.to_string())?;
             wrote_config = true;
+            // Omarchy's saved choices for the displays saved here would win
+            // over monitors.lua on this reload and every one after it.
+            if let Some((before, after)) = host_settings {
+                write_atomic(&store.directory.join(HOST_BACKUP), before.as_bytes(), 0o600)
+                    .map_err(|e| e.to_string())?;
+                write_atomic(&host_path, after.as_bytes(), mode_of(&host_path)?)
+                    .map_err(|e| e.to_string())?;
+                wrote_host = true;
+            }
             reload_config(monitor_changes)?;
             let errors = run(&["hyprctl", "configerrors"])?;
             if !errors.is_empty() {
@@ -1094,7 +1192,10 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
     let pending = revert(
         &plan,
         &snapshot,
-        wrote_config,
+        Written {
+            config: wrote_config,
+            host: wrote_host,
+        },
         gtk_step,
         // No GTK write without its record: a busy or broken state file stops
         // the restore with a problem, and the trial stays for recovery when
@@ -1116,6 +1217,9 @@ fn worker(store: &Store, token: &str) -> Result<(), String> {
 struct Trial {
     config_before: String,
     config_after: String,
+    /// Omarchy's saved monitor choices before and after Keep removes the
+    /// saved displays' lines (see omarchy), when it removes any.
+    host_settings: Option<(String, String)>,
     gtk_base: Value,
     gtk_value: Value,
     /// The session value that a restore puts back.
@@ -1137,6 +1241,13 @@ impl Trial {
         let mut trial = Trial {
             config_before: py::to_str(get(state, "configBefore")),
             config_after: py::to_str(get(state, "configAfter")),
+            host_settings: match (
+                get(state, "hostSettingsBefore").as_str(),
+                get(state, "hostSettingsAfter").as_str(),
+            ) {
+                (Some(before), Some(after)) => Some((before.to_owned(), after.to_owned())),
+                _ => None,
+            },
             gtk_base: get(&gtk, "base").clone(),
             gtk_value: get(&gtk, "value").clone(),
             environment_before: get(state, "gtkEnvironmentBefore").clone(),
@@ -1171,8 +1282,17 @@ impl Trial {
     }
 }
 
-/// The revert: monitors.lua back to configBefore if the trial wrote it and it
-/// still holds what the trial wrote, the displays back to the snapshot, the
+/// The files that a Keep wrote: monitors.lua and Omarchy's saved monitor
+/// choices.
+#[derive(Clone, Copy)]
+struct Written {
+    config: bool,
+    host: bool,
+}
+
+/// The revert: Omarchy's saved monitor choices and monitors.lua back to
+/// what they were if the trial wrote them and they still hold what the
+/// trial wrote, the displays back to the snapshot, the
 /// session's GTK scale as gtk_revert decides from `gtk_step` (`record`
 /// records each restore step first), then the compositor's after it. Each
 /// thing that failed is added to `problems`. It returns the compositor
@@ -1181,25 +1301,50 @@ impl Trial {
 fn revert(
     trial: &Trial,
     snapshot: &[Monitor],
-    wrote_config: bool,
+    wrote: Written,
     gtk_step: &str,
     record: &mut Record<'_>,
     backup: &Path,
     problems: &mut Vec<String>,
 ) -> Option<Value> {
     let config = config_path();
+    let changed = |backup: &Path| {
+        format!(
+            "Configuration changed externally; its backup is in {}",
+            backup.display()
+        )
+    };
+    // One reload after both files are back.
+    let mut reload = false;
+    if wrote.host
+        && let Some((before, after)) = &trial.host_settings
+    {
+        let path = omarchy::settings_path();
+        let restored = read_optional(&path).and_then(|now| {
+            if now.as_ref() != Some(after) {
+                return Ok(false);
+            }
+            write_atomic(&path, before.as_bytes(), mode_of(&path)?).map_err(|e| e.to_string())?;
+            Ok(true)
+        });
+        match restored {
+            Ok(true) => reload = true,
+            Ok(false) => problems.push(changed(&backup.with_file_name(HOST_BACKUP))),
+            Err(error) => problems.push(format!("Could not restore displays: {error}")),
+        }
+    }
     let restored = (|| -> Result<(), String> {
-        if wrote_config {
+        if wrote.config {
             if read_text(&config)? == trial.config_after {
                 write_atomic(&config, trial.config_before.as_bytes(), mode_of(&config)?)
                     .map_err(|e| e.to_string())?;
-                reload_config(trial.monitor_changes)?;
+                reload = true;
             } else {
-                problems.push(format!(
-                    "Configuration changed externally; its backup is in {}",
-                    backup.display()
-                ));
+                problems.push(changed(backup));
             }
+        }
+        if reload {
+            reload_config(trial.monitor_changes)?;
         }
         Ok(())
     })();
@@ -1445,11 +1590,18 @@ fn recover_dead_trial(store: &Store, state: &mut State) -> Result<bool, String> 
     // restore it only while it holds exactly what the trial wrote.
     let config = read_text(&config_path()).unwrap_or_default();
     let wrote_config = trial.config_after != trial.config_before && config == trial.config_after;
+    // The same for Omarchy's saved choices, which Keep writes after it.
+    let wrote_host = trial.host_settings.as_ref().is_some_and(|(_, after)| {
+        read_optional(&omarchy::settings_path()).is_ok_and(|now| now.as_ref() == Some(after))
+    });
     let backup = store.directory.join("monitors.lua.backup");
     let pending = revert(
         &trial,
         &snapshot,
-        wrote_config,
+        Written {
+            config: wrote_config,
+            host: wrote_host,
+        },
         &trial.environment_step,
         &mut |key, value| {
             set_or_remove(state, key, value);
@@ -1678,6 +1830,8 @@ fn shown_state(state: &State) -> State {
     for hidden in [
         "configBefore",
         "configAfter",
+        "hostSettingsBefore",
+        "hostSettingsAfter",
         "snapshot",
         "gtkEnvironmentBefore",
         "gtkEnvironmentStep",
@@ -1708,11 +1862,28 @@ fn act(
     let live = live_monitors()?;
     reconcile(&mut state, &live)?;
     let config = config_path();
-    let (current_gtk, gtk_error) =
-        match read_text(&config).and_then(|text| lua::gtk_scale_setting(&text)) {
-            Ok((value, _)) => (Value::from(value), String::new()),
+    let config_text = read_text(&config);
+    let host = config_text
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|text| host_of(text, &live));
+    // While Omarchy's saved monitor scales set GDK_SCALE, a value in
+    // monitors.lua would not last past the next reload: show theirs and
+    // refuse a change (GTK_MANAGED).
+    let (current_gtk, gtk_error) = match (&config_text, &host) {
+        (Ok(text), Ok(host)) => match gtk_scale_now(text, host, &live) {
+            Ok((value, managed)) => (
+                Value::from(value),
+                if managed {
+                    GTK_MANAGED.into()
+                } else {
+                    String::new()
+                },
+            ),
             Err(error) => (Value::Null, error),
-        };
+        },
+        (Err(error), _) | (_, Err(error)) => (Value::Null, error.clone()),
+    };
     let default_gtk = json!({"base": current_gtk, "value": current_gtk});
     let mut gtk = state
         .get("gtkScale")
@@ -1807,6 +1978,21 @@ fn act(
             } else {
                 lua::update_config(&before, &edited, &draft, &base)?
             };
+            // Omarchy's saved choices for the displays this trial saves lose
+            // their lines at Keep, or they would win over monitors.lua.
+            let host_settings = if edited.is_empty() {
+                None
+            } else {
+                let host = host?;
+                let removed = host.without(&edited);
+                if let Some(settings) = &removed {
+                    after = keep_managed_gtk(&host, settings, &live, &draft, after)?;
+                }
+                removed.map(|settings| (host.settings.unwrap_or_default(), settings))
+            };
+            let (before_host, after_host) = host_settings.unzip();
+            set_or_remove(&mut state, "hostSettingsBefore", before_host.into());
+            set_or_remove(&mut state, "hostSettingsAfter", after_host.into());
             if gtk_changed {
                 after = lua::update_gtk_scale(&after, &gtk_value)?;
                 let session = session_gtk_scale()?;

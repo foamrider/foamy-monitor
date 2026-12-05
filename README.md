@@ -100,6 +100,24 @@ keeps `scale = omarchy_monitor_scale`, so `omarchy hyprland monitor scaling`
 and the stock scale buttons still reach it; a scale you pick in this panel is
 saved as a number for that display.
 
+On Omarchy 4.6, Omarchy saves its own display choices for each monitor in
+`~/.local/state/omarchy/monitors/settings` and applies them after
+monitors.lua on every reload and when a monitor arrives, so they would undo
+a Keep. Keep therefore removes the lines of the displays it saves from that
+file; every other line stays as written. The previous file is kept as
+`omarchy-monitor-settings.backup` in the helper's state directory, and a
+trial that reverts after Keep puts it back while it still holds what Keep
+wrote. `omarchy_monitor_panel_settings = false` in monitors.lua turns
+Omarchy's saved choices off; the plugin then leaves the file alone.
+
+Without a GTK scale in monitors.lua, the GTK scale is Omarchy's default from
+`default/hypr/monitors.lua` (2 on Omarchy 4.6; GTK's own 1 on 4.5), so
+choosing 1 writes `hl.env("GDK_SCALE", "1")`. While a connected display has
+a scale saved by Omarchy, Omarchy sets `GDK_SCALE` from the lowest display
+scale after monitors.lua: the panel shows that value and does not change it.
+When Keep removes the last such scale, it writes that value to monitors.lua,
+so `GDK_SCALE` does not change.
+
 Saving GTK scale updates `GDK_SCALE` in the Hyprland and D-Bus/systemd user
 environments. The plugin reads the session value from the systemd manager's
 `Environment` property (`busctl --user --json=short get-property`), which gives

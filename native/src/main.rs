@@ -63,6 +63,29 @@
 //!   keeps `scale = omarchy_monitor_scale` when Omarchy's knob drives the
 //!   catch-all rule. The GTK scale is one standalone `hl.env("GDK_SCALE",
 //!   "<n>")` or `tostring(<local>)` of a single-use `local <name> = <n>`.
+//! - Omarchy 4.6 (see `omarchy.rs`): `$OMARCHY_PATH/default/hypr/monitors.lua`
+//!   (default `/usr/share/omarchy`) gives the GTK scale without a setting in
+//!   monitors.lua (its literal `GDK_SCALE`, else 1), and Omarchy's saved
+//!   display choices, `$XDG_STATE_HOME/omarchy/monitors/settings` (default
+//!   `~/.local/state`; read as it is, at most 16 MiB, never a symlink),
+//!   apply after monitors.lua unless monitors.lua sets
+//!   `omarchy_monitor_panel_settings = false`. While a connected, enabled,
+//!   unmirrored display has a saved scale there, the GTK scale is
+//!   Omarchy's (the lowest scale, rounded, at least 1), `gtkScale.error` is
+//!   "GTK scale follows the display scales that Omarchy saved" and a GTK
+//!   change is refused. `apply` records the file without the lines of the
+//!   edited displays (by identity: the workspaces file's name for the
+//!   connector, else the description, else the connector) as
+//!   `hostSettingsBefore`/`hostSettingsAfter` (not shown in replies), and,
+//!   when that removes the last saved scale that set the GTK scale and the
+//!   GTK scale would change, adds that value to `configAfter`. Keep refuses
+//!   ("Omarchy's saved display settings changed during the test; try
+//!   again") a file that no longer holds `hostSettingsBefore`, and after
+//!   writing monitors.lua writes `omarchy-monitor-settings.backup` (0600)
+//!   and the file (atomic, its mode kept) before the reload. A revert (and
+//!   a recovery, while the file holds `hostSettingsAfter`) puts it back
+//!   while it holds what Keep wrote, else reports "Configuration changed
+//!   externally; its backup is in …"; one reload follows both restores.
 //! - The session's `GDK_SCALE` is read from `busctl --user --json=short
 //!   get-property org.freedesktop.systemd1 /org/freedesktop/systemd1
 //!   org.freedesktop.systemd1.Manager Environment` (`{"type":"as",
@@ -199,6 +222,7 @@ use serde_json::{Value, json};
 mod display;
 mod fluxcast;
 mod lua;
+mod omarchy;
 mod py;
 
 const USAGE: &str = "usage: foamy-monitor-helper {status,patch,discard,apply,keep,revert,worker,gtk-scale} [--token TOKEN]\n       \
