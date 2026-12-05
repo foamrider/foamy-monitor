@@ -59,6 +59,60 @@ test("cast lines other than phase and exit events are ignored", () => {
   assert.equal(Model.parseFluxCastEvent('{"type":"log"}'), null)
 })
 
+// The helper's cast events in the order the bridge writes them (native/src/
+// fluxcast.rs), "stop" for Stop sent, and the process exit last: the phases
+// shown on the way and the settled state.
+function castRun(steps, code, started) {
+  var state = Model.castState("starting")
+  var shown = [state.phase]
+  for (var step of steps) {
+    state = step === "stop" ? Model.castStop(state) : Model.castEvent(state, Model.parseFluxCastEvent(JSON.stringify(step)))
+    if (state.phase !== shown[shown.length - 1]) shown.push(state.phase)
+  }
+  var settled = Model.castFinish(state, code, started !== false)
+  return { shown: shown, phase: settled.phase, detail: settled.detail }
+}
+var phase = (name, detail) => ({ type: "phase", phase: name, detail: detail || "" })
+var exit = (expected, code) => ({ type: "exit", expected: expected, code: code })
+
+test("cast lifecycle: event orders and how each cast settles", () => {
+  var cases = [
+    ["Stop, then the late shutdown lines and the expected exit", [phase("casting"), "stop", phase("stopping"), phase("casting"), phase("error", "RTSP teardown not acknowledged"), exit(true, 0)], 0,
+      ["starting", "casting", "stopping"], "idle", ""],
+    ["Stop, and the bridge is killed before its exit event", [phase("casting"), "stop", phase("stopping"), phase("error", "late")], -9,
+      ["starting", "casting", "stopping"], "idle", ""],
+    ["a stop the bridge got from elsewhere and confirmed", [phase("casting"), phase("stopping"), phase("casting"), phase("error", "late"), exit(true, 0)], 0,
+      ["starting", "casting", "stopping"], "idle", ""],
+    ["a stop from elsewhere with no exit event (the bridge was killed)", [phase("casting"), phase("stopping")], 137,
+      ["starting", "casting", "stopping"], "error", "Cast ended (137)"],
+    ["a cast that fails on its own", [phase("connecting"), phase("error", "Wi-Fi Direct is off"), phase("error", "Wi-Fi Direct is off"), exit(false, 1)], 1,
+      ["starting", "connecting", "error"], "error", "Wi-Fi Direct is off"],
+    ["a failure the helper reported before Stop reached it", [phase("casting"), phase("error", "Receiver left"), exit(false, 1), "stop"], 0,
+      ["starting", "casting", "error", "stopping"], "error", "Receiver left"],
+    ["an error made obsolete by later progress, then a clean end", [phase("error", "retrying"), phase("casting"), phase("idle", "Cast ended"), exit(false, 0)], 0,
+      ["starting", "error", "casting", "idle"], "idle", ""],
+    ["a missing dependency reported before Stop, without an exit event", [phase("error", "FluxCast unavailable"), "stop"], 69,
+      ["starting", "error", "stopping"], "error", "FluxCast unavailable"],
+    ["Stop before a late dependency message", ["stop", phase("error", "FluxCast unavailable")], 69,
+      ["starting", "stopping"], "idle", ""],
+    ["a cast that ends early without an exit event", [phase("connecting")], 1,
+      ["starting", "connecting"], "error", "Cast ended (1)"],
+    ["lines after the exit event", [phase("casting"), exit(true, 0), phase("error", "late")], 0,
+      ["starting", "casting"], "idle", ""],
+    ["an unknown phase", [phase("casting"), phase("rebooting")], 0,
+      ["starting", "casting"], "error", "Cast ended (0)"]
+  ]
+  for (var [name, steps, code, shown, settled, detail] of cases)
+    assert.deepEqual(castRun(steps, code), { shown: shown, phase: settled, detail: detail }, name)
+  assert.deepEqual(castRun([], 127, false), { shown: ["starting"], phase: "error", detail: "FluxCast failed" }, "a cast that never started")
+})
+
+test("a second Stop changes nothing", () => {
+  var stopping = Model.castStop(Model.castState("casting"))
+  assert.equal(stopping.requested, true)
+  assert.equal(Model.castStop(stopping), stopping)
+})
+
 test("refresh rates of the chosen resolution, highest first, with their labels", () => {
   // Advertised modes can repeat rates across resolutions; keep only this mode.
   assert.deepEqual(Model.refreshRatesFor([

@@ -1158,7 +1158,6 @@ ShellRoot {
       shell.service.statusPending = false
       shell.service.error = ""
       shell.service.wirelessError = ""
-      shell.service.castPhase = "idle"
       shell.service.wirelessScanState = "idle"
       panel(0).close()
       shell.sh("mv \"$FOAMY_FAKEBIN/bash.kept\" \"$FOAMY_FAKEBIN/bash\"", function () {
@@ -1397,14 +1396,26 @@ ShellRoot {
       }, "the Scan button's refresh reached FluxCast", wifiJ)
     })
   }
+  property bool stoppedQueuedCast: false
   function wifiJ() {
     var view = panel(1).popup.bodyItem
     eq(shell.service.scanRunning, true, "a refresh runs")
     eq(shell.service.wirelessPeers.length, 2, "the Scan button keeps the list too")
     view.connectPeer(shell.service.wirelessPeers[0])
     // A cast that starts at once sets "starting" in this same call.
-    eq(shell.service.castPhase, "idle", "the pick waits for the scan to stop")
+    eq(shell.service.castRunning, false, "the pick waits for the scan to stop")
     check(shell.service.pendingCast !== null, "the pick is kept until the scan stopped")
+    if (!stoppedQueuedCast) {
+      stoppedQueuedCast = true
+      shell.service.stopCast()
+      until(() => !shell.service.scanRunning, "the cancelled pick drains its scan", function () {
+        check(!shell.service.castRunning && !shell.service.pendingCast, "Stop before scan completion prevents casting")
+        if (shell.service.castRunning)
+          shell.service.stopCast()
+        until(() => !shell.service.castRunning, "no cast running after the cancelled pick", wifiH)
+      })
+      return
+    }
     until(function () {
       return !shell.service.scanRunning && shell.service.castRunning
     }, "the cast after the scan", wifiK)
@@ -1418,19 +1429,125 @@ ShellRoot {
     eq(shell.service.wirelessPeers.length, 2, "a stopped refresh keeps the list")
     shell.service.stopCast()
     panel(1).close()
-    shell.sh("rm -f \"$FOAMY_CALLS.peers\" \"$FOAMY_CALLS.scandelay\"; touch \"$FOAMY_CALLS.stubborn\"", function () {
+    shell.sh("rm -f \"$FOAMY_CALLS.peers\" \"$FOAMY_CALLS.scandelay\"", function () {
       until(function () {
         return !shell.service.castRunning
-      }, "the cast to stop", scanStopA)
+      }, "the cast to stop", castStopA)
     })
+  }
+
+  // ---- The cast lifecycle around a stop (fake: $FOAMY_CALLS.stopnoise) ----
+  // A stopped FluxCast still logs while it shuts down: the bridge forwards a
+  // late "casting" and an "error" after its "stopping". The user's Stop owns
+  // the outcome: the phase goes stopping -> idle and no error is left.
+  property var castPhasesSeen: []
+  function recordCastPhase() {
+    castPhasesSeen = castPhasesSeen.concat([shell.service.castPhase])
+  }
+  function startTestCast(marker, next) {
+    shell.mark(marker, function () {
+      shell.service.connectWirelessPeer({
+        address: "0A:0B:0C:0D:0E:0F"
+      }, "Den", "eDP-1")
+      until(function () {
+        return shell.service.castPhase === "casting" && shell.loggedAfter(marker, "fluxcast-ready")
+      }, "the cast after " + marker + " reached the receiver", next)
+    })
+  }
+  function castStopA() {
+    eq(shell.service.castPhase, "idle", "a stopped cast ends idle")
+    eq(shell.service.wirelessError, "", "a stopped cast is no failure")
+    shell.sh("touch \"$FOAMY_CALLS.casting\" \"$FOAMY_CALLS.stopnoise\"", function () {
+      startTestCast("lifecycle-start", castStopB)
+    })
+  }
+  function castStopB() {
+    panel(1).open()
+    var view = panel(1).popup.bodyItem
+    view.setTab("Wireless")
+    castPhasesSeen = []
+    shell.service.castPhaseChanged.connect(recordCastPhase)
+    view.scanOrStop()
+    // A second Stop (button, IPC or teardown) while the first is under way
+    // sends nothing more: FluxCast gets one SIGINT, not an escalation.
+    shell.service.stopCast()
+    eq(shell.service.castPhase, "stopping", "Stop shows the stopping phase at once")
+    eq(view.itemFor("scan").actionEnabled, false, "Stop is inert while the stop is under way")
+    until(function () {
+      return !shell.service.castRunning
+    }, "the noisy stop to end", castStopC)
+  }
+  function castStopC() {
+    shell.service.castPhaseChanged.disconnect(recordCastPhase)
+    eq(JSON.stringify(castPhasesSeen), '["stopping","idle"]', "a stop's late FluxCast lines never show again")
+    eq(shell.service.castPhase, "idle", "a noisy stop ends idle")
+    eq(shell.service.wirelessError, "", "a noisy stop leaves no error")
+    until(function () {
+      return shell.loggedAfter("lifecycle-start", "fluxcast-signal")
+    }, "FluxCast logged its stop signal", function () {
+      var signals = shell.linesAfter("lifecycle-start").filter(function (line) {
+        return line.indexOf("fluxcast-signal") === 0
+      })
+      eq(JSON.stringify(signals), JSON.stringify(["fluxcast-signal\t2"]), "a repeated Stop sends one SIGINT")
+      // The popup shown again after the stop: no Casting line, no error.
+      panel(1).close()
+      panel(1).open()
+      var view = panel(1).popup.bodyItem
+      view.setTab("Wireless")
+      eq(view.itemFor("scan").label, view.tr("Scan"), "the reopened tab offers Scan, not Stop")
+      var line = shell.findNamed(view, "wirelessStatusLabel")
+      eq(line && line.isError, false, "the reopened tab shows no error after a stop")
+      check(line && line.text !== view.tr("Casting to %1", "Den"), "the reopened tab shows no cast")
+      panel(1).close()
+      until(function () {
+        return !shell.service.scanning
+      }, "the reopened tab's scan stopped", castExternalA)
+    })
+  }
+  // Something other than Stop signals the bridge (its own stop path): the
+  // bridge reports "stopping", the late lines and a clean, expected exit.
+  // That is a stop too, not a failure.
+  function castExternalA() {
+    startTestCast("external-start", function () {
+      var pid = shell.service.castProc.processId
+      check(pid > 0, "the cast has a process id")
+      shell.sh("kill -TERM " + pid, function () {
+        until(function () {
+          return !shell.service.castRunning
+        }, "the externally stopped cast to end", castExternalB)
+      })
+    })
+  }
+  function castExternalB() {
+    eq(shell.service.castPhase, "idle", "a stop the bridge confirms ends idle")
+    eq(shell.service.wirelessError, "", "a stop the bridge confirms leaves no error")
+    shell.sh("rm -f \"$FOAMY_CALLS.stopnoise\" \"$FOAMY_CALLS.casting\"; printf 'Wi-Fi Direct is off' > \"$FOAMY_CALLS.castfail\"", function () {
+      shell.service.connectWirelessPeer({
+        address: "0A:0B:0C:0D:0E:0F"
+      }, "Den", "eDP-1")
+      until(function () {
+        return shell.service.castRunning && shell.service.castPhase === "error"
+      }, "FluxCast to report a failure before exit", function () {
+        eq(panel(0).statusObject().wirelessDisplay.error, "Wi-Fi Direct is off", "IPC reports a current cast failure before exit")
+        shell.sh("rm -f \"$FOAMY_CALLS.castfail\"", function () {
+          until(() => !shell.service.castRunning, "the failing cast to end", castFailedA)
+        })
+      })
+    })
+  }
+  // A cast that fails on its own still shows FluxCast's reason.
+  function castFailedA() {
+    eq(shell.service.castPhase, "error", "a failed cast ends in error")
+    eq(shell.service.castDetail, "Wi-Fi Direct is off", "a failed cast keeps FluxCast's reason")
+    eq(shell.service.wirelessError, "Wi-Fi Direct is off", "a failed cast reports FluxCast's reason")
+    shell.service.wirelessError = ""
+    shell.sh("rm -f \"$FOAMY_CALLS.castfail\"; touch \"$FOAMY_CALLS.stubborn\"", scanStopA)
   }
 
   // ---- A scan whose FluxCast ignores the stop (fake: $FOAMY_CALLS.stubborn) ----
   // The first stop is SIGINT to FluxCast; the watchdog's second signal makes
   // the bridge SIGTERM it. The watchdog runs at 500 ms here (12 s live).
   function scanStopA() {
-    eq(shell.service.castPhase, "idle", "a stopped cast ends idle")
-    eq(shell.service.wirelessError, "", "a stopped cast is no failure")
     var watchdog = shell.service.scanStopWatchdog
     check(watchdog !== undefined, "the scan has a stop watchdog")
     if (watchdog)

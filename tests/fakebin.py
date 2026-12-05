@@ -137,13 +137,21 @@ if os.path.exists(os.environ["FOAMY_CALLS"] + ".textfail"):
         # $FOAMY_CALLS.scanfail present a scan fails at once: an "ERROR:" line
         # with that file's reason, exit 1. A "fluxcast-ready"
         # line in $FOAMY_CALLS says its signal handlers are in place. With
-        # $FOAMY_CALLS.casting present a cast reaches its receiver.
+        # $FOAMY_CALLS.casting present a cast reaches its receiver. With
+        # $FOAMY_CALLS.castfail present a cast fails on its own: an "ERROR:"
+        # line with that file's reason, exit 1. With $FOAMY_CALLS.stopnoise
+        # present a stopped FluxCast logs a late progress line and an
+        # "ERROR:" line while it shuts down, then exits 0 after 0.3 s.
         "fluxcast": LOGGER
         + """
 import signal
 def stop(number, _frame):
     with open(os.environ["FOAMY_CALLS"], "a") as log:
         log.write("fluxcast-signal\\t%d\\n" % number)
+    if os.path.exists(os.environ["FOAMY_CALLS"] + ".stopnoise"):
+        print("[FluxCast WFD RTSP] PLAY accepted; media stream started.", flush=True)
+        print("ERROR: RTSP teardown not acknowledged", flush=True)
+        time.sleep(0.3)
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
@@ -174,6 +182,13 @@ if "--wfd-scan" in sys.argv and os.path.exists(peers):
     time.sleep(float(open(delay).read()) if os.path.exists(delay) else 0.8)
     print(open(peers).read(), flush=True)
     sys.exit(0)
+castfail = os.environ["FOAMY_CALLS"] + ".castfail"
+if "--wfd-peer" in sys.argv and os.path.exists(castfail):
+    print("ERROR: " + open(castfail).read(), flush=True)
+    deadline = time.monotonic() + 5
+    while os.path.exists(castfail) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sys.exit(1)
 if "--wfd-peer" in sys.argv and os.path.exists(os.environ["FOAMY_CALLS"] + ".casting"):
     # The receiver accepted the stream: the bridge reports "casting".
     print("[FluxCast WFD RTSP] PLAY accepted; media stream started.", flush=True)

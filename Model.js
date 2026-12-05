@@ -252,6 +252,72 @@ function parseFluxCastEvent(raw) {
   return event
 }
 
+// The wireless cast's lifecycle. MonitorService keeps one value of this for
+// its cast process, and every helper event, Stop and the process exit go
+// through the functions below, so a late line can never undo a Stop.
+//   phase      "idle", a progress phase (CAST_PROGRESS), "stopping" or "error"
+//   detail     the helper's text for the phase
+//   requested  Stop was sent (button, IPC, teardown): any exit is a clean stop
+//   outcome    the helper's exit event: "" (none yet), "stopped" (a stop it
+//              was asked for, by us or anyone), "ended" (a clean end) or
+//              "failed"
+//   failure    the reason of the last error the helper reported; a later
+//              progress phase makes it obsolete
+// While stopping, the bridge still forwards FluxCast's shutdown lines (late
+// progress, teardown errors): they never change the phase shown, and only
+// the exit event or the process exit decides how the cast ended.
+var CAST_PROGRESS = ["starting", "scanning", "connecting", "waiting", "casting"]
+
+function castState(phase, detail) {
+  return { phase: phase, detail: detail || "", requested: false, outcome: "", failure: "" }
+}
+
+function castWith(state, changes) {
+  var next = {}
+  for (var key in state) next[key] = state[key]
+  for (key in changes) next[key] = changes[key]
+  return next
+}
+
+// Stop was sent. A second Stop changes nothing (the stop watchdog escalates).
+function castStop(state) {
+  if (state.requested) return state
+  return castWith(state, { phase: "stopping", detail: "", requested: true, errorAtStop: state.failure })
+}
+
+// One parsed helper event (parseFluxCastEvent); anything else is ignored.
+function castEvent(state, event) {
+  if (!event || state.outcome) return state
+  if (event.type === "exit")
+    return castWith(state, { outcome: event.expected === true ? "stopped" : state.failure ? "failed" : "ended" })
+  var phase = String(event.phase || "")
+  var detail = String(event.detail || "")
+  var stopping = state.phase === "stopping"
+  if (phase === "stopping")
+    return stopping ? state : castWith(state, { phase: phase, detail: detail })
+  if (phase === "error")
+    return castWith(state, stopping ? { failure: detail } : { phase: phase, detail: detail, failure: detail })
+  if (phase === "idle")
+    return castWith(state, stopping ? { failure: "" } : { phase: phase, detail: detail, failure: "" })
+  if (stopping || CAST_PROGRESS.indexOf(phase) < 0) return state
+  return castWith(state, { phase: phase, detail: detail, failure: "" })
+}
+
+// The cast process exited (started) or never started: the settled state,
+// "idle" or "error". A failure the helper reported wins over a Stop sent
+// after it; otherwise a Stop or a clean exit event is no failure.
+function castFinish(state, code, started) {
+  if (!started) return castState("error", "FluxCast failed")
+  if (state.outcome === "failed") return castState("error", state.failure)
+  // Startup errors can exit without a final helper event. A later Stop
+  // must preserve that error; shutdown messages after Stop do not count.
+  if (!state.outcome && state.errorAtStop) return castState("error", state.errorAtStop)
+  if (state.outcome || state.requested) return castState("idle")
+  if (state.phase === "error") return castState("error", state.detail)
+  if (state.phase === "idle") return castState("idle")
+  return castState("error", "Cast ended (" + code + ")")
+}
+
 // Hyprland events that change which outputs exist or how they are set up.
 // Everything else (focus, workspaces, windows) leaves the display list alone.
 var LAYOUT_EVENTS = ["monitoradded", "monitoraddedv2", "monitorremoved", "monitorremovedv2", "configreloaded"]
@@ -336,6 +402,10 @@ if (typeof module !== "undefined") {
     footprint: footprint,
     parseFluxCastScan: parseFluxCastScan,
     parseFluxCastEvent: parseFluxCastEvent,
+    castState: castState,
+    castStop: castStop,
+    castEvent: castEvent,
+    castFinish: castFinish,
     WIRELESS_TTL_MS: WIRELESS_TTL_MS,
     WIRELESS_REFRESH_MIN_MS: WIRELESS_REFRESH_MIN_MS,
     wirelessCacheFresh: wirelessCacheFresh,

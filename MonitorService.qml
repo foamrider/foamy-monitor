@@ -644,11 +644,14 @@ Singleton {
   property real wirelessScannedAt: 0
   property int wirelessScanRuns: 0
   property string wirelessError: ""
-  property string castPhase: "idle"
-  property string castDetail: ""
+  // The cast's lifecycle (Model.castState): only connectWirelessPeer,
+  // stopCast, applyCastEvent and finishCast change it.
+  property var castState: Model.castState("idle")
+  readonly property string castPhase: castState.phase
+  readonly property string castDetail: castState.detail
+  readonly property bool castStopRequested: castState.requested
   property string castTargetName: ""
   property string castMonitor: ""
-  property bool castExpectedStop: false
   property bool wirelessScanExpectedStop: false
   property bool wirelessScanTimedOut: false
   // A receiver picked during a refresh: the scan stops first, then it casts.
@@ -738,9 +741,7 @@ Singleton {
     pendingCast = null
     castTargetName = label
     castMonitor = monitor
-    castExpectedStop = false
-    castPhase = "starting"
-    castDetail = ""
+    castState = Model.castState("starting")
     wirelessError = ""
     castProc.pending = true
     castProc.command = helper(["cast", "--peer", peer.address, "--monitor", monitor, "--output-res", "1920x1080", "--fps", "30", "--bitrate", "4M", "--timeout", "8"])
@@ -756,22 +757,18 @@ Singleton {
     return true
   }
   function stopCast() {
-    if (!castProc.running || castExpectedStop)
+    pendingCast = null
+    if (!castProc.running || castStopRequested)
       return
-    castExpectedStop = true
-    castPhase = "stopping"
+    castState = Model.castStop(castState)
     castStopWatchdog.stage = 0
     castProc.signal(15)
     castStopWatchdog.restart()
   }
   function applyCastEvent(line) {
-    var event = Model.parseFluxCastEvent(line)
-    if (!event || event.type !== "phase")
-      return
-    castPhase = String(event.phase)
-    castDetail = String(event.detail || "")
-    if (castPhase === "error")
-      wirelessError = castDetail
+    // A line after the cast settled belongs to no cast.
+    if (castProc.pending)
+      castState = Model.castEvent(castState, Model.parseFluxCastEvent(line))
   }
   // A popup closed: stop a scan nobody watches (the found list stays cached).
   function releaseWireless() {
@@ -892,25 +889,14 @@ Singleton {
     castProc.pending = false
     castStopWatchdog.stop()
     castStopWatchdog.stage = 0
-    const expected = castExpectedStop
-    castExpectedStop = false
     if (started && FoamyNative.unavailable(code)) {
       markUnavailable()
-      castPhase = "error"
+      castState = Model.castState("error", wirelessError)
       return
     }
-    if (expected) {
-      castPhase = "idle"
-      castDetail = ""
-    } else if (!started) {
-      castPhase = "error"
-      castDetail = "FluxCast failed"
-      wirelessError = "FluxCast failed"
-    } else if (castPhase !== "idle" && castPhase !== "error") {
-      castPhase = "error"
-      castDetail = "Cast ended (" + code + ")"
+    castState = Model.castFinish(castState, code, started)
+    if (castPhase === "error")
       wirelessError = castDetail
-    }
   }
   property TrackedProcess castProc: TrackedProcess {
     stdout: SplitParser {
