@@ -27,6 +27,8 @@ ShellRoot {
   property int failures: 0
   property int panelCount: 3
   property int runsBefore: 0
+  property string displayBeforeMalformed: ""
+  property int levelAtWriteFailure: -1
 
   function check(ok, label) {
     checks++
@@ -62,6 +64,13 @@ ShellRoot {
     return panels.itemAt(i)
   }
   readonly property var service: Monitor.MonitorService
+  Connections {
+    target: shell.service
+    function onBrightnessFailureChanged() {
+      if (shell.service.brightnessFailure)
+        shell.levelAtWriteFailure = shell.service.brightnessFor("DP-2").percent
+    }
+  }
 
   FoamyWait {
     id: wait
@@ -314,6 +323,26 @@ ShellRoot {
   function statusErrorB() {
     eq(shell.service.error, "", "the next good status run clears it")
     eq(shell.service.liveMonitors.length, 3, "the displays are back")
+    shell.displayBeforeMalformed = displaySnapshot()
+    shell.sh("cd \"$FOAMY_FAKEBIN\" && cp monitors.json monitors.json.kept && \"${FOAMY_PYTHON:-/usr/bin/python3}\" -I - <<'PY'\nimport json\nrows = json.load(open('monitors.json.kept'))\nrows[0]['y'] = 200\nrows[-1]['availableModes'] = {'invalid': []}\njson.dump(rows, open('monitors.json', 'w'))\nPY", function () {
+      shell.service.refresh()
+      until(displayIdle, "the status run with a malformed display row", malformedStatus)
+    })
+  }
+  function displaySnapshot() {
+    return JSON.stringify([shell.service.transaction, shell.service.liveMonitors, shell.service.gtkScale, shell.service.statePath, shell.service.displayChangesSaved])
+  }
+  function malformedStatus() {
+    check(shell.service.error.indexOf("Could not read display settings: ") === 0, "a malformed success reports a status error")
+    check(displaySnapshot() === shell.displayBeforeMalformed, "a malformed success keeps the complete previous display state")
+    shell.sh("cd \"$FOAMY_FAKEBIN\" && mv monitors.json.kept monitors.json", function () {
+      shell.service.refresh()
+      until(function () {
+        return displayIdle() && shell.service.error === ""
+      }, "a valid reply after the malformed success", openDisplay)
+    })
+  }
+  function openDisplay() {
     panel(0).open()
     until(function () {
       var view = panel(0).popup.bodyItem
@@ -465,13 +494,13 @@ ShellRoot {
     panel(1).close()
     // The level changed elsewhere (laptop keys, the monitor's buttons) while
     // every popup was closed: a wheel step after the burst re-reads first.
-    var aged = Object.assign({}, shell.service.brightness)
+    var aged = Object.assign({}, shell.service.confirmedBrightness)
     aged["DP-2"] = {
       available: true,
       percent: 55,
       at: Date.now() - 10000
     }
-    shell.service.brightness = aged
+    shell.service.confirmedBrightness = aged
     shell.sh("printf 80 > \"$FOAMY_CALLS.brightness.DP-2\"", stepSixB)
   }
 
@@ -490,9 +519,9 @@ ShellRoot {
       delta: 5
     }, panel(2)), 90, "steps within the burst reuse it")
     // An explicit level queued behind a read keeps later steps relative to it.
-    var unknown = Object.assign({}, shell.service.brightness)
+    var unknown = Object.assign({}, shell.service.confirmedBrightness)
     delete unknown["DP-1"]
-    shell.service.brightness = unknown
+    shell.service.confirmedBrightness = unknown
     eq(shell.service.changeBrightness("DP-1", {
       value: 40
     }, null), 0, "an unread display queues the level")
@@ -500,13 +529,13 @@ ShellRoot {
       delta: 5
     }, null), 0, "and the following step")
     // A step waiting on a stale reading, then an explicit level: the level wins for good.
-    var stale = Object.assign({}, shell.service.brightness)
+    var stale = Object.assign({}, shell.service.confirmedBrightness)
     stale["eDP-1"] = {
       available: true,
       percent: 30,
       at: Date.now() - 10000
     }
-    shell.service.brightness = stale
+    shell.service.confirmedBrightness = stale
     eq(shell.service.changeBrightness("eDP-1", {
       delta: 5
     }, null), 0, "a step on a stale reading waits for a read")
@@ -531,9 +560,9 @@ ShellRoot {
     shell.sh("touch \"$FOAMY_CALLS.ddchang\"", hangB)
   }
   function hangB() {
-    var unknown = Object.assign({}, shell.service.brightness)
+    var unknown = Object.assign({}, shell.service.confirmedBrightness)
     delete unknown["DP-1"]
-    shell.service.brightness = unknown
+    shell.service.confirmedBrightness = unknown
     eq(shell.service.changeBrightness("DP-1", {
       delta: 5
     }, null), 0, "a step on an unread display waits for its read")
@@ -567,20 +596,50 @@ ShellRoot {
     return !shell.service.advancedBusy && displayIdle()
   }
   function errorsA() {
-    shell.sh("touch \"$FOAMY_CALLS.ddcfail\"", function () {
-      eq(shell.service.setBrightness("DP-2", 70), 70, "a level the display will refuse")
-      until(brightnessIdle, "the refused write", errorsB)
+    shell.sh("printf 30 > \"$FOAMY_CALLS.brightness.DP-2\"; touch \"$FOAMY_CALLS.ddcfail\"", function () {
+      shell.service.readBrightness("DP-2")
+      until(brightnessIdle, "the confirmed 30% reading", function () {
+        eq(shell.service.brightnessFor("DP-2").percent, 30, "fixture: confirmed brightness")
+        eq(shell.service.setBrightness("DP-2", 70), 70, "a level the display will refuse")
+        eq(shell.service.brightnessFor("DP-2").percent, 70, "the pending write shows its requested level")
+        until(brightnessIdle, "the refused write", errorsB)
+      })
     })
   }
   function errorsB() {
     eq(shell.service.error, "DDC write failed on DP-2", "a failed brightness write shows its error")
+    eq(shell.service.brightnessFor("DP-2").percent, 30, "a refused write restores confirmed brightness")
     shell.sh("rm -f \"$FOAMY_CALLS.ddcfail\"", function () {
-      shell.service.setBrightness("DP-2", 75)
-      until(brightnessIdle, "the next brightness write", errorsC)
+      shell.service.changeBrightness("DP-2", {
+        delta: 5
+      }, null)
+      until(brightnessIdle, "the relative step after refusal", errorsC)
     })
   }
   function errorsC() {
+    eq(shell.service.brightnessFor("DP-2").percent, 35, "the next +5 uses 30% as its base")
     eq(shell.service.error, "", "the next good brightness write clears it")
+    shell.sh("touch \"$FOAMY_CALLS.ddcfail\" \"$FOAMY_CALLS.ddchold\"", function () {
+      mark("hold-brightness-write", function () {
+        shell.service.setBrightness("DP-2", 70)
+        until(function () {
+          return loggedAfter("hold-brightness-write", "ddc-failure-held")
+        }, "the earlier write is running and will fail", errorsQueued)
+      })
+    })
+  }
+  function errorsQueued() {
+    shell.service.setBrightness("DP-2", 60)
+    shell.levelAtWriteFailure = -1
+    shell.sh("rm -f \"$FOAMY_CALLS.ddcfail\" \"$FOAMY_CALLS.ddchold\"", function () {
+      until(function () {
+        return brightnessIdle() && loggedAfter("hold-brightness-write", "omarchy-brightness-display\t--no-osd\t--monitor\tDP-2\t60%")
+      }, "the newer write reaches the command and finishes after the refusal", errorsQueuedDone)
+    })
+  }
+  function errorsQueuedDone() {
+    eq(shell.levelAtWriteFailure, 60, "the first refusal keeps the newer requested level visible")
+    eq(shell.service.brightnessFor("DP-2").percent, 60, "the newer request becomes the confirmed level")
     shell.sh("touch \"$FOAMY_CALLS.textfail\"", function () {
       shell.service.setTextSize(12)
       until(advancedIdle, "the refused text size", errorsD)
@@ -1386,13 +1445,14 @@ ShellRoot {
   function wifiH() {
     eq(shell.service.wirelessPeers.length, 2, "the new scan lists the receivers")
     // Picking a receiver during a refresh stops the scan, then casts.
-    shell.sh("printf 5 > \"$FOAMY_CALLS.scandelay\"; printf '%s\\n' refresh-start >> \"$FOAMY_CALLS\"", function () {
+    const marker = stoppedQueuedCast ? "refresh-before-cast" : "refresh-before-cancelled-cast"
+    shell.sh("printf 5 > \"$FOAMY_CALLS.scandelay\"; printf '%s\\n' '" + marker + "' >> \"$FOAMY_CALLS\"", function () {
       shell.service.wirelessScannedAt -= 30000
       panel(1).popup.bodyItem.scanOrStop()
       // runtime.py looks for the stop signal that FluxCast logs; a stop sent
       // before its handlers are in place would end it without that line.
       until(function () {
-        return shell.service.scanRunning && shell.loggedAfter("refresh-start", "fluxcast-ready")
+        return shell.service.scanRunning && shell.loggedAfter(marker, "fluxcast-ready")
       }, "the Scan button's refresh reached FluxCast", wifiJ)
     })
   }
@@ -1417,7 +1477,7 @@ ShellRoot {
       return
     }
     until(function () {
-      return !shell.service.scanRunning && shell.service.castRunning
+      return !shell.service.scanRunning && shell.service.castRunning && shell.loggedAfter("refresh-before-cast", "fluxcast\t--protocol\twfd\t--wfd-peer")
     }, "the cast after the scan", wifiK)
   }
   function wifiK() {
