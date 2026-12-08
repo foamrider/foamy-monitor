@@ -27,10 +27,12 @@ test("a scan reply becomes clean receivers", () => {
 })
 
 test("unreadable scan output is an error", () => {
-  assert.deepEqual(Model.parseFluxCastScan('{'), {
-    peers: [],
-    error: "Could not read the FluxCast scan"
-  })
+  for (const raw of ['{', '{"ok":true}', '{"ok":true,"peers":{}}']) {
+    assert.deepEqual(Model.parseFluxCastScan(raw), {
+      peers: [],
+      error: "Could not read the FluxCast scan"
+    }, raw)
+  }
 })
 
 test("a failed scan keeps its error and missing packages", () => {

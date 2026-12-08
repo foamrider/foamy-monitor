@@ -143,7 +143,8 @@ function parseFluxCastScan(raw) {
     }
   }
 
-  var sourcePeers = Array.isArray(payload.peers) ? payload.peers : []
+  if (!Array.isArray(payload.peers)) return { peers: [], error: "Could not read the FluxCast scan" }
+  var sourcePeers = payload.peers
   var peers = []
   for (var i = 0; i < sourcePeers.length; i++) {
     var peer = sourcePeers[i]
