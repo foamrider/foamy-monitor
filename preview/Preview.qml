@@ -81,7 +81,7 @@ Item {
       value: 2,
       error: ""
     }
-    service.brightness = {
+    service.confirmedBrightness = {
       "eDP-1": {
         available: true,
         percent: 64

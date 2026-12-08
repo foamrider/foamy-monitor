@@ -202,16 +202,10 @@ Singleton {
       return
     }
     try {
-      var result = JSON.parse(text)
+      const result = Model.parseDisplayReply(text, Quickshell.env("XDG_RUNTIME_DIR"))
       if (!result.ok) {
         // A failed command that ran a recovery also sends the state it left.
-        const state = result.state
-        function validRows(rows) {
-          return Array.isArray(rows) && rows.every(function (row) {
-            return row && typeof row.id === "string" && typeof row.name === "string"
-          })
-        }
-        if (state && ["idle", "applying", "testing", "saving", "reverting"].indexOf(state.phase) >= 0 && validRows(state.base) && validRows(state.draft) && JSON.stringify(transaction) !== JSON.stringify(state))
+        if (Model.validDisplayState(result.state) && JSON.stringify(transaction) !== JSON.stringify(result.state))
           transaction = result.state
         commandFailed(result.error, action, payload, serial, requester)
         return
@@ -223,14 +217,9 @@ Singleton {
         transaction = result.state
       if (JSON.stringify(liveMonitors) !== JSON.stringify(result.live))
         liveMonitors = result.live
-      var gtk = result.gtkScale || {
-        base: null,
-        value: null,
-        error: "Could not read GTK scale"
-      }
-      if (JSON.stringify(gtkScale) !== JSON.stringify(gtk))
-        gtkScale = gtk
-      if (result.statePath && result.statePath !== statePath)
+      if (JSON.stringify(gtkScale) !== JSON.stringify(result.gtkScale))
+        gtkScale = result.gtkScale
+      if (result.statePath !== statePath)
         statePath = result.statePath
       if (action !== "status" || error === statusError)
         error = ""
@@ -352,7 +341,26 @@ Singleton {
   }
 
   // ---- Brightness (DDC or backlight via omarchy-brightness-display) -------
-  property var brightness: ({})        // name -> { available, percent }
+  property var confirmedBrightness: ({}) // name -> { available, percent, at }
+  // Show the latest intent while it is pending, then fall back to confirmed
+  // readings. A refusal only removes the failed job from this projection.
+  readonly property var brightness: {
+    var levels = Object.assign({}, confirmedBrightness)
+    var job = brightnessProc.job
+    if (job && job.kind === "write")
+      levels[job.name] = {
+        available: true,
+        percent: job.value,
+        pending: true
+      }
+    for (const name of Object.keys(brightnessWrites))
+      levels[name] = {
+        available: true,
+        percent: brightnessWrites[name],
+        pending: true
+      }
+    return levels
+  }
   property var brightnessWrites: ({})  // name -> percent, latest wins
   property var brightnessReads: []     // names
   property var brightnessAfterRead: ({}) // name -> { delta } or { value }, applied once known
@@ -371,24 +379,20 @@ Singleton {
   // Every reading carries its time: a cached level older than a wheel burst is
   // re-read before a relative step (laptop keys, other apps and the monitor's
   // own buttons change it while every popup is closed).
-  function _store(name, value) {
-    var next = Object.assign({}, brightness)
+  function confirmBrightness(name, value) {
+    var next = Object.assign({}, confirmedBrightness)
     next[name] = {
       available: value.available,
       percent: value.percent,
       at: Date.now()
     }
-    brightness = next
+    confirmedBrightness = next
   }
   function setBrightness(name, percent) {
     var known = brightness[name]
     if (!name || !known || !known.available)
       return -1
     var value = Model.clampBrightness(percent)
-    _store(name, {
-      available: true,
-      percent: value
-    })
     // A level being written supersedes changes still waiting for a read
     // (slider, IPC level or a step on a fresh reading); otherwise a later
     // read would apply a stale step over it.
@@ -416,7 +420,7 @@ Singleton {
     if (!name)
       return -1
     var absolute = change.value !== undefined
-    if (known && (Model.brightnessFresh(known, Date.now()) || (absolute && known.available))) {
+    if (known && (known.pending || Model.brightnessFresh(known, Date.now()) || (absolute && known.available))) {
       if (!known.available)
         return -1
       return setBrightness(name, absolute ? change.value : known.percent + change.delta)
@@ -439,6 +443,7 @@ Singleton {
     var job = Model.nextBrightnessJob(brightnessWrites, brightnessReads, brightnessDebounce.running)
     if (!job)
       return
+    brightnessProc.job = job
     if (job.kind === "write") {
       var writes = Object.assign({}, brightnessWrites)
       delete writes[job.name]
@@ -454,7 +459,6 @@ Singleton {
       })
       brightnessProc.command = brightnessDeadline().concat(["omarchy-brightness-display", "--monitor", job.name])
     }
-    brightnessProc.job = job
     brightnessProc.running = true
   }
   // One DDC job runs at a time, so a hung one (a wedged I2C bus, a monitor
@@ -471,22 +475,34 @@ Singleton {
     return ["timeout", "--kill-after=2s", brightnessTimeoutSeconds + "s"]
   }
   // The one end of a brightness job: exited, or never started (Quickshell
-  // then emits no exited(), only running -> false). The job is taken first,
-  // so the running -> false that follows an exit finds nothing to finish.
+  // then emits no exited(), only running -> false). The running -> false
+  // that follows an exit finds no job left to finish.
   function finishBrightness(code, started) {
     var job = brightnessProc.job
     if (!job)
       return
+    // Confirm before dropping the pending level so a successful write never
+    // shows the previous reading between the two updates.
+    if (job.kind === "write" && !code)
+      confirmBrightness(job.name, {
+        available: true,
+        percent: job.value
+      })
     brightnessProc.job = null
     if (job.kind === "write" && code) {
       root.error = (started ? String(brightnessError.text).trim() : "") || "Could not set brightness"
       root.brightnessFailure = root.error
     } else if (job.kind === "write") {
       root.clearFailure("brightnessFailure")
-    } else if (job.kind === "read" && root.brightnessWrites[job.name] === undefined) {
-      root._store(job.name, Model.parseBrightness(code, brightnessOutput.text))
+    } else {
+      const reading = Model.parseBrightness(code, brightnessOutput.text)
+      const hasWrite = root.brightnessWrites[job.name] !== undefined
+      // A good read still establishes the level to restore if the queued
+      // write fails. A failed read leaves the last confirmed reading in use.
+      if (reading.available || !hasWrite)
+        root.confirmBrightness(job.name, reading)
       var change = root.brightnessAfterRead[job.name]
-      if (change) {
+      if (change && !hasWrite) {
         var after = Object.assign({}, root.brightnessAfterRead)
         delete after[job.name]
         root.brightnessAfterRead = after
@@ -515,8 +531,10 @@ Singleton {
     interval: 150
     onTriggered: root.pumpBrightness()
   }
-  property Process brightnessProc: Process {
+  component BrightnessProcess: Process {
     property var job: null
+  }
+  property BrightnessProcess brightnessProc: BrightnessProcess {
     stdout: StdioCollector {
       id: brightnessOutput
       waitForEnd: true

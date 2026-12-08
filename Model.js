@@ -143,7 +143,8 @@ function parseFluxCastScan(raw) {
     }
   }
 
-  var sourcePeers = Array.isArray(payload.peers) ? payload.peers : []
+  if (!Array.isArray(payload.peers)) return { peers: [], error: "Could not read the FluxCast scan" }
+  var sourcePeers = payload.peers
   var peers = []
   for (var i = 0; i < sourcePeers.length; i++) {
     var peer = sourcePeers[i]
@@ -239,6 +240,75 @@ function changedFields(base, draft) {
 function footprint(monitor) {
   var w=Math.round(monitor.width/monitor.scale), h=Math.round(monitor.height/monitor.scale)
   return monitor.transform%2 ? {w:h,h:w} : {w:w,h:h}
+}
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function isString(value) {
+  return typeof value === "string"
+}
+
+function validDisplayGeometry(row) {
+  if (![row.x, row.y, row.width, row.height, row.transform].every(Number.isSafeInteger)) return false
+  if (row.width < 0 || row.height < 0 || row.transform < 0 || row.transform > 7) return false
+  if (!Number.isFinite(row.scale) || row.scale <= 0) return false
+  var size = footprint(row)
+  return Number.isSafeInteger(size.w) && Number.isSafeInteger(size.h)
+}
+
+function validDisplayRows(rows) {
+  if (!Array.isArray(rows)) return false
+  var ids = new Set()
+  return rows.every(function(row) {
+    if (!isObject(row) || !isString(row.id) || !row.id || ids.has(row.id) ||
+        !isString(row.name) || !row.name) return false
+    ids.add(row.id)
+    return [row.selector, row.description, row.make, row.model, row.serial, row.mirrorOf].every(isString) &&
+      [row.connected, row.disabled, row.focused].every(value => typeof value === "boolean") &&
+      validDisplayGeometry(row) &&
+      Number.isFinite(row.refreshRate) && row.refreshRate >= 0 &&
+      Array.isArray(row.availableModes) && row.availableModes.every(isString)
+  })
+}
+
+function validDisplayState(state) {
+  return isObject(state) &&
+    ["idle", "applying", "testing", "saving", "reverting"].indexOf(state.phase) >= 0 &&
+    Number.isSafeInteger(state.revision) && state.revision >= 0 &&
+    [state.error, state.errorReason, state.decision, state.token].every(value => value === undefined || isString(value)) &&
+    (state.phase === "idle" || !!state.token) &&
+    (state.deadline === undefined || (Number.isFinite(state.deadline) && state.deadline >= 0)) &&
+    (state.phase !== "testing" || state.deadline > 0) &&
+    (state.errorProblems === undefined || (Array.isArray(state.errorProblems) && state.errorProblems.every(isString))) &&
+    validDisplayRows(state.base) && validDisplayRows(state.draft)
+}
+
+function validGtkScale(gtk) {
+  return isObject(gtk) && [gtk.base, gtk.value].every(value => value === null || (Number.isInteger(value) && value >= 1)) &&
+    isString(gtk.error)
+}
+
+function validDisplayStatePath(path, runtimeDir) {
+  if (!isString(path)) return false
+  var match = /^(\/.*)\/foamy-monitor-[0-9a-f]{16}\/state\.json$/.exec(path)
+  return !!match && (match[1] === String(runtimeDir).replace(/\/+$/, "") || /^\/tmp\/foamy-[0-9]+$/.test(match[1]))
+}
+
+function validDisplaySuccess(reply, runtimeDir) {
+  return validDisplayState(reply.state) && validDisplayRows(reply.live) && reply.live.length > 0 &&
+    reply.live.every(row => row.connected) && validGtkScale(reply.gtkScale) &&
+    validDisplayStatePath(reply.statePath, runtimeDir)
+}
+
+function parseDisplayReply(text, runtimeDir) {
+  var reply = JSON.parse(text)
+  if (isObject(reply)) {
+    if (reply.ok === true && validDisplaySuccess(reply, runtimeDir)) return reply
+    if (reply.ok === false && isString(reply.error) && reply.error) return reply
+  }
+  throw new Error("Invalid display reply")
 }
 
 function parseFluxCastEvent(raw) {
@@ -400,6 +470,8 @@ if (typeof module !== "undefined") {
     scaleOptions: scaleOptions,
     changedFields: changedFields,
     footprint: footprint,
+    validDisplayState: validDisplayState,
+    parseDisplayReply: parseDisplayReply,
     parseFluxCastScan: parseFluxCastScan,
     parseFluxCastEvent: parseFluxCastEvent,
     castState: castState,

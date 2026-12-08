@@ -2,6 +2,50 @@ const assert = require("node:assert/strict")
 const { test } = require("node:test")
 const Model = require("../Model.js")
 
+test("display replies validate state, monitor rows, GTK scale and the watched path", () => {
+  const runtime = "/tmp/private-runtime"
+  const filename = "foamy-monitor-0123456789abcdef/state.json"
+  const connected = {
+    id: "eDP-1", name: "eDP-1", selector: "eDP-1", description: "", make: "", model: "", serial: "",
+    connected: true, disabled: false, focused: true, x: -100, y: 0, width: 1920, height: 1080,
+    transform: 0, scale: 1.25, refreshRate: 59.94, mirrorOf: "", availableModes: ["1920x1080@59.94Hz"]
+  }
+  const disconnected = { ...connected, id: "DP-1", name: "DP-1", selector: "DP-1", connected: false }
+  const status = {
+    ok: true,
+    state: { phase: "idle", revision: 2, base: [connected, disconnected], draft: [connected, disconnected] },
+    live: [connected],
+    gtkScale: { base: null, value: null, error: "Could not read GTK scale" },
+    statePath: runtime + "/" + filename
+  }
+  const parse = reply => Model.parseDisplayReply(JSON.stringify(reply), runtime)
+  assert.deepEqual(parse(status), status, "a disconnected draft and unavailable GTK scale are valid")
+  const testing = {
+    ...status,
+    state: { ...status.state, phase: "testing", deadline: 1712345678.25, token: "trial", decision: "" },
+    gtkScale: { base: 5, value: 5, error: "" },
+    statePath: "/tmp/foamy-1000/" + filename
+  }
+  assert.deepEqual(parse(testing), testing, "a running trial can use the helper's fallback path")
+  for (const [name, change] of [
+    ["non-boolean success", { ok: "true" }],
+    ["missing draft", { state: { ...status.state, draft: undefined } }],
+    ["unknown phase", { state: { ...status.state, phase: "unknown" } }],
+    ["missing trial token", { state: { ...testing.state, token: undefined } }],
+    ["no live rows", { live: [] }],
+    ["invalid live row", { live: [connected, null] }],
+    ["unrenderable logical geometry", { live: [{ ...connected, scale: 1e-307 }] }],
+    ["non-numeric geometry", { live: [{ ...connected, width: "1920" }] }],
+    ["duplicate draft ID", { state: { ...status.state, draft: [connected, connected] } }],
+    ["missing GTK scale", { gtkScale: undefined }],
+    ["invalid GTK scale", { gtkScale: { ...status.gtkScale, value: "2" } }],
+    ["unrelated state path", { statePath: "/tmp/unrelated/" + filename }],
+    ["malformed failure", { ok: false, error: { message: "refused" } }]
+  ]) {
+    assert.throws(() => parse({ ...status, ...change }), /Invalid display reply/, name)
+  }
+})
+
 test("a scan reply becomes clean receivers", () => {
   assert.deepEqual(Model.parseFluxCastScan(JSON.stringify({
     ok: true,
@@ -27,10 +71,12 @@ test("a scan reply becomes clean receivers", () => {
 })
 
 test("unreadable scan output is an error", () => {
-  assert.deepEqual(Model.parseFluxCastScan('{'), {
-    peers: [],
-    error: "Could not read the FluxCast scan"
-  })
+  for (const raw of ['{', '{"ok":true}', '{"ok":true,"peers":{}}']) {
+    assert.deepEqual(Model.parseFluxCastScan(raw), {
+      peers: [],
+      error: "Could not read the FluxCast scan"
+    }, raw)
+  }
 })
 
 test("a failed scan keeps its error and missing packages", () => {
