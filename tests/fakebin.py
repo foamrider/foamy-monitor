@@ -97,6 +97,12 @@ level = os.environ["FOAMY_CALLS"] + ".brightness." + name
 if any(a.endswith("%") for a in sys.argv[1:]):
     if os.path.exists(os.environ["FOAMY_CALLS"] + ".ddcfail"):
         # A write the display refuses: the message on stderr, exit 1.
+        hold = os.environ["FOAMY_CALLS"] + ".ddchold"
+        if os.path.exists(hold):
+            with open(os.environ["FOAMY_CALLS"], "a") as log:
+                log.write("ddc-failure-held\\n")
+            while os.path.exists(hold):
+                time.sleep(0.01)
         sys.stderr.write("DDC write failed on " + name + "\\n")
         sys.exit(1)
     # Like hardware, a written level reads back.
